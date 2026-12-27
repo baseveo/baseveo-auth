@@ -38,7 +38,7 @@ Baseveo's Go authentication service: sign-up, password sign-in, sessions, JWT. A
 - Imports grouped as stdlib, external, then `github.com/baseveo`.
 - Table-driven unit tests with testify, Arrange-Act-Assert; injected clock and randomness (`Dependencies.Now`, `Dependencies.Random`). The fake store in `internal/account/fixtures_test.go` must keep the same semantics as the Postgres store.
 - A new migration is a new `NNNN_name.sql` file; never change a migration that has already shipped.
-- The migration runner (`migrate`) and the closest accepted value to a mistyped one (`suggest`) come from `github.com/baseveo/baseveo-go`, vendored in `vendor/`: after a new baseveo-go tag, `go get github.com/baseveo/baseveo-go@<tag> && go mod tidy && go mod vendor`.
+- The migration runner (`migrate`) and the closest accepted value to a mistyped one (`suggest`) come from `github.com/baseveo/baseveo-go`, a Go module like the others (`vendor/` is not committed): after a new baseveo-go tag, `go get github.com/baseveo/baseveo-go@<tag> && go mod tidy`.
 - Every route except `GET /healthz` and `GET /readyz` registers on the `api` mux, wrapped by `gatewayauth` (baseveo-go): nothing else on the root mux, otherwise the route accepts identity headers from anyone.
 - A change to an account goes through `Service.audited` (or `auditedAttempt` when a refusal writes something too), which records its event in the same transaction; a refusal goes through `recordRefusal`. Events hold values of closed lists and IDs only. A new refusal error is listed in `refusals`, a new event in the README.
 - The same errors for an unknown email and a wrong password: do not reveal which accounts exist at sign-in.
