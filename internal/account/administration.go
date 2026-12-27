@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/baseveo/baseveo-auth/internal/audit"
 )
 
 // deletedEmailDomain receives no mail (RFC 2606): a softly deleted user's address becomes
@@ -53,7 +55,8 @@ type AdminUpdate struct {
 // UpdateUserAsAdmin applies update to a user who is not softly deleted. A new password or a ban
 // ends every session of the user. An email converts an anonymous user at once; a password alone
 // is refused for them, as it would be useless without an address.
-func (service *Service) UpdateUserAsAdmin(ctx context.Context, id string, update AdminUpdate) (User, error) {
+func (service *Service) UpdateUserAsAdmin(ctx context.Context, id string, update AdminUpdate) (user User, err error) {
+	defer func() { service.recordRefusal(ctx, audit.UserUpdated, audit.ServiceRole, id, err) }()
 	current, err := service.GetUser(ctx, id)
 	if err != nil {
 		return User{}, err
@@ -85,39 +88,59 @@ func (service *Service) UpdateUserAsAdmin(ctx context.Context, id string, update
 	}
 
 	now := service.dependencies.Now()
-	updated, err := service.dependencies.Store.UpdateUser(ctx, id, func(stored *StoredUser) error {
-		if update.Email != nil && email != stored.Email {
-			stored.Email, stored.NewEmail = email, ""
-			stored.EmailConfirmedAt = now
-			stored.IsAnonymous = false
+	var updated User
+	err = service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		var (
+			events []audit.Event
+			err    error
+		)
+		changed := func(name audit.Name) {
+			events = append(events, service.event(ctx, name, audit.ServiceRole, id))
 		}
-		if update.ConfirmEmail && stored.EmailConfirmedAt.IsZero() {
-			stored.EmailConfirmedAt = now
-		}
-		if passwordHash != "" {
-			stored.PasswordHash = passwordHash
-		}
-		if update.UserMetadata != nil {
-			stored.UserMetadata = stored.UserMetadata.Merged(update.UserMetadata)
-			if err := stored.UserMetadata.checkSize("user_metadata", MaximumUserMetadataBytes); err != nil {
-				return err
+		updated, err = service.dependencies.Store.UpdateUser(ctx, id, func(stored *StoredUser) error {
+			if update.Email != nil && email != stored.Email {
+				stored.Email, stored.NewEmail = email, ""
+				stored.EmailConfirmedAt = now
+				stored.IsAnonymous = false
+				changed(audit.EmailChanged)
 			}
-		}
-		if update.AppMetadata != nil {
-			stored.AppMetadata = stored.AppMetadata.Merged(update.AppMetadata)
-			if err := stored.AppMetadata.checkSize("app_metadata", MaximumAppMetadataBytes); err != nil {
-				return err
+			if update.ConfirmEmail && stored.EmailConfirmedAt.IsZero() {
+				stored.EmailConfirmedAt = now
 			}
-		}
-		if update.Ban != nil {
-			stored.BannedUntil = time.Time{}
-			if *update.Ban > 0 {
-				stored.BannedUntil = now.Add(*update.Ban)
+			if passwordHash != "" {
+				stored.PasswordHash = passwordHash
+				changed(audit.PasswordChanged)
 			}
-		}
-		stored.EndSessions = passwordHash != "" || (update.Ban != nil && *update.Ban > 0)
-		return nil
-	}, now)
+			if update.UserMetadata != nil {
+				stored.UserMetadata = stored.UserMetadata.Merged(update.UserMetadata)
+				if err := stored.UserMetadata.checkSize("user_metadata", MaximumUserMetadataBytes); err != nil {
+					return err
+				}
+			}
+			if update.AppMetadata != nil {
+				stored.AppMetadata = stored.AppMetadata.Merged(update.AppMetadata)
+				if err := stored.AppMetadata.checkSize("app_metadata", MaximumAppMetadataBytes); err != nil {
+					return err
+				}
+			}
+			if update.Ban != nil {
+				stored.BannedUntil = time.Time{}
+				if *update.Ban > 0 {
+					stored.BannedUntil = now.Add(*update.Ban)
+					changed(audit.UserBanned)
+				} else {
+					changed(audit.UserUnbanned)
+				}
+			}
+			// The rest of the profile: that the address is confirmed, and the metadata.
+			if update.ConfirmEmail || update.UserMetadata != nil || update.AppMetadata != nil {
+				changed(audit.UserUpdated)
+			}
+			stored.EndSessions = passwordHash != "" || (update.Ban != nil && *update.Ban > 0)
+			return nil
+		}, now)
+		return events, err
+	})
 	if err != nil {
 		var metadataError *MetadataError
 		if errors.As(err, &metadataError) || errors.Is(err, ErrEmailTaken) || errors.Is(err, ErrUserNotFound) {
@@ -135,13 +158,21 @@ func (service *Service) UpdateUserAsAdmin(ctx context.Context, id string, update
 // the password, the metadata and the OAuth identities, ends the sessions and records deleted_at.
 // Deleting softly a user already deleted softly changes nothing.
 func (service *Service) DeleteUser(ctx context.Context, id string, soft bool) error {
-	if !soft {
-		if err := service.dependencies.Store.DeleteUser(ctx, id); err != nil {
-			return fmt.Errorf("delete user: %w", err)
+	err := service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		deleted := []audit.Event{service.event(ctx, audit.UserDeleted, audit.ServiceRole, id)}
+		if soft {
+			return deleted, service.deleteSoftly(ctx, id)
 		}
-		return nil
-	}
+		if err := service.dependencies.Store.DeleteUser(ctx, id); err != nil {
+			return nil, fmt.Errorf("delete user: %w", err)
+		}
+		return deleted, nil
+	})
+	service.recordRefusal(ctx, audit.UserDeleted, audit.ServiceRole, id, err)
+	return err
+}
 
+func (service *Service) deleteSoftly(ctx context.Context, id string) error {
 	now := service.dependencies.Now()
 	_, err := service.dependencies.Store.UpdateUser(ctx, id, func(stored *StoredUser) error {
 		stored.EndSessions = true
@@ -193,7 +224,8 @@ type GeneratedLink struct {
 // GenerateLink creates the token of an email link and returns the link instead of sending it.
 // signup and invite create the user, and give ErrEmailTaken for a registered address; the other
 // types need an existing user, or give ErrUserNotFound. Links are not throttled here.
-func (service *Service) GenerateLink(ctx context.Context, request LinkRequest) (GeneratedLink, error) {
+func (service *Service) GenerateLink(ctx context.Context, request LinkRequest) (link GeneratedLink, err error) {
+	defer func() { service.recordRefusal(ctx, audit.LinkGenerated, audit.ServiceRole, "", err) }()
 	if service.dependencies.SiteURL == nil {
 		return GeneratedLink{}, ErrLinksDisabled
 	}
@@ -213,7 +245,12 @@ func (service *Service) GenerateLink(ctx context.Context, request LinkRequest) (
 	if err != nil {
 		return GeneratedLink{}, err
 	}
-	issued, err := service.issueLink(ctx, user.ID, purpose, address, false)
+	var issued issuedLink
+	err = service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		var err error
+		issued, err = service.issueLink(ctx, user.ID, purpose, address, false)
+		return []audit.Event{service.event(ctx, audit.LinkGenerated, audit.ServiceRole, user.ID)}, err
+	})
 	if err != nil {
 		return GeneratedLink{}, err
 	}
@@ -225,7 +262,7 @@ func (service *Service) GenerateLink(ctx context.Context, request LinkRequest) (
 func (service *Service) linkTarget(ctx context.Context, purpose Purpose, request LinkRequest) (User, string, error) {
 	switch purpose {
 	case PurposeEmailConfirmation:
-		user, err := service.registerUser(ctx, request.Email, request.Password, time.Time{}, request.Data)
+		user, err := service.registerUser(ctx, request.Email, request.Password, time.Time{}, request.Data, service.event(ctx, audit.UserCreated, audit.ServiceRole, ""))
 		return user, "", err
 	case PurposeInvite:
 		user, err := service.createInvitedUser(ctx, request.Email, request.Data)
@@ -275,7 +312,8 @@ func (*NewEmailError) Unwrap() error { return ErrInvalidEmail }
 // confirms the address and opens a session. An address already registered gives ErrEmailTaken:
 // the caller is the application's server, not a stranger probing for accounts. redirectTo, when
 // not empty, is the page the link opens instead of SITE_URL.
-func (service *Service) Invite(ctx context.Context, email string, data Metadata, redirectTo string) (User, error) {
+func (service *Service) Invite(ctx context.Context, email string, data Metadata, redirectTo string) (user User, err error) {
+	defer func() { service.recordRefusal(ctx, audit.UserInvited, audit.ServiceRole, "", err) }()
 	if service.dependencies.Mailer == nil {
 		return User{}, ErrEmailDisabled
 	}
@@ -289,7 +327,7 @@ func (service *Service) Invite(ctx context.Context, email string, data Metadata,
 	if err := service.admitEmail(ctx); err != nil {
 		return User{}, err
 	}
-	user, err := service.createInvitedUser(ctx, email, data)
+	user, err = service.createInvitedUser(ctx, email, data)
 	if err != nil {
 		return User{}, err
 	}
@@ -304,7 +342,7 @@ func (service *Service) createInvitedUser(ctx context.Context, email string, dat
 	if err != nil {
 		return User{}, err
 	}
-	user, err := service.dependencies.Store.CreateUser(ctx, NewUser{
+	user, err := service.createUser(ctx, service.event(ctx, audit.UserInvited, audit.ServiceRole, ""), NewUser{
 		Email:        normalizedEmail,
 		CreatedAt:    service.dependencies.Now(),
 		UserMetadata: data,

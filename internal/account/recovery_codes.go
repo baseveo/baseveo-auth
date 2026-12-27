@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/encryption"
 )
 
@@ -57,7 +58,8 @@ type RecoveryCodeStore interface {
 
 // GenerateRecoveryCodes draws new recovery codes for the caller, replacing the previous ones, and
 // returns them, shown once. The caller needs a verified factor, and an aal2 session.
-func (service *Service) GenerateRecoveryCodes(ctx context.Context, caller Caller) ([]string, error) {
+func (service *Service) GenerateRecoveryCodes(ctx context.Context, caller Caller) (generated []string, err error) {
+	defer func() { service.recordRefusal(ctx, audit.RecoveryCodesReplaced, audit.User, caller.UserID, err) }()
 	if !service.MFAEnabled() {
 		return nil, ErrMFADisabled
 	}
@@ -94,7 +96,10 @@ func (service *Service) GenerateRecoveryCodes(ctx context.Context, caller Caller
 		keyID = digest.KeyID
 		digests = append(digests, digest.Digest)
 	}
-	err = service.dependencies.Store.ReplaceRecoveryCodes(ctx, user.ID, keyID, digests, service.dependencies.Now())
+	err = service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		err := service.dependencies.Store.ReplaceRecoveryCodes(ctx, user.ID, keyID, digests, service.dependencies.Now())
+		return []audit.Event{service.event(ctx, audit.RecoveryCodesReplaced, audit.User, user.ID)}, err
+	})
 	if errors.Is(err, ErrNoVerifiedFactor) {
 		return nil, err
 	}
@@ -127,11 +132,14 @@ func (service *Service) VerifyRecoveryCode(ctx context.Context, caller Caller, c
 	}
 	normalized, valid := normalizeRecoveryCode(code)
 	if !valid {
+		service.recordRefusal(ctx, audit.RecoveryCodeUsed, audit.User, caller.UserID, ErrWrongRecoveryCode)
 		return SignedIn{}, ErrWrongRecoveryCode
 	}
 	now := service.dependencies.Now()
 	candidates := service.dependencies.FactorKey.Digests(recoveryCodeMessage(caller.UserID, normalized))
-	err := service.dependencies.Store.UseRecoveryCode(ctx, caller.UserID, candidates, now, factorFailureLimit)
+	err := service.auditedAttempt(ctx, service.event(ctx, audit.RecoveryCodeUsed, audit.User, caller.UserID), func(ctx context.Context) error {
+		return service.dependencies.Store.UseRecoveryCode(ctx, caller.UserID, candidates, now, factorFailureLimit)
+	})
 	if errors.Is(err, ErrMFAVerificationFailed) || errors.Is(err, ErrTooManyFactorAttempts) {
 		return SignedIn{}, err
 	}

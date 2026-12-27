@@ -18,10 +18,12 @@ import (
 
 	"github.com/baseveo/baseveo-auth/internal/accesstoken"
 	"github.com/baseveo/baseveo-auth/internal/account"
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/mail"
 	"github.com/baseveo/baseveo-auth/internal/mailqueue"
 	"github.com/baseveo/baseveo-auth/internal/password"
 	basetoken "github.com/baseveo/baseveo-go/accesstoken"
+	"github.com/baseveo/baseveo-go/requestid"
 )
 
 const (
@@ -204,6 +206,24 @@ type memoryStore struct {
 	factors          map[string]*account.StoredFactor
 	challenges       map[string]*memoryChallenge
 	recoveryCodes    map[string][]*memoryRecoveryCode
+	events           []audit.Event
+	// auditFailure is what RecordEvent returns when set.
+	auditFailure error
+}
+
+// Atomically cannot undo what work wrote before it failed: the tests of internal/postgres check that.
+func (*memoryStore) Atomically(ctx context.Context, work func(context.Context) error) error {
+	return work(ctx)
+}
+
+func (store *memoryStore) RecordEvent(_ context.Context, event audit.Event) error {
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+	if store.auditFailure != nil {
+		return store.auditFailure
+	}
+	store.events = append(store.events, event)
+	return nil
 }
 
 type memoryOneTimeToken struct {
@@ -509,7 +529,7 @@ func (store *memoryStore) SaveRefreshToken(_ context.Context, token account.NewR
 	return nil
 }
 
-func (store *memoryStore) UseRefreshToken(_ context.Context, hash []byte, successor account.NewRefreshToken, issue func(account.UsedRefreshToken) error) error {
+func (store *memoryStore) UseRefreshToken(ctx context.Context, hash []byte, successor account.NewRefreshToken, issue func(account.UsedRefreshToken) error) error {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
 	token, found := store.refreshTokens[hex.EncodeToString(hash)]
@@ -518,6 +538,12 @@ func (store *memoryStore) UseRefreshToken(_ context.Context, hash []byte, succes
 	}
 	session := store.sessions[token.sessionID]
 	if token.used {
+		if !session.revoked {
+			store.events = append(store.events, audit.Event{
+				OccurredAt: successor.CreatedAt, Name: audit.SessionRevoked, Outcome: audit.Success, Actor: audit.System,
+				UserID: session.userID, RequestID: requestid.FromContext(ctx),
+			})
+		}
 		session.revoked = true
 		return account.ErrRefreshTokenReused
 	}

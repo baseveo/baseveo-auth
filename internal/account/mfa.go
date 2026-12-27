@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/baseveo/baseveo-auth/internal/accesstoken"
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/encryption"
 	"github.com/baseveo/baseveo-auth/internal/totp"
 )
@@ -226,7 +227,8 @@ func (service *Service) MFAEnabled() bool {
 }
 
 // Enrol creates an unverified TOTP factor for the caller. The first right code for it verifies it.
-func (service *Service) Enrol(ctx context.Context, caller Caller, request EnrolRequest) (Enrolment, error) {
+func (service *Service) Enrol(ctx context.Context, caller Caller, request EnrolRequest) (enrolment Enrolment, err error) {
+	defer func() { service.recordRefusal(ctx, audit.FactorEnrolled, audit.User, caller.UserID, err) }()
 	if !service.MFAEnabled() {
 		return Enrolment{}, ErrMFADisabled
 	}
@@ -260,9 +262,14 @@ func (service *Service) Enrol(ctx context.Context, caller Caller, request EnrolR
 	if err != nil {
 		return Enrolment{}, fmt.Errorf("seal TOTP secret: %w", err)
 	}
-	factor, err := service.dependencies.Store.CreateFactor(ctx, NewFactor{
-		ID: factorID, UserID: user.ID, FriendlyName: friendlyName, SealedSecret: sealed, KeyID: keyID, CreatedAt: service.dependencies.Now(),
-	}, maximumFactors)
+	var factor Factor
+	err = service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		var err error
+		factor, err = service.dependencies.Store.CreateFactor(ctx, NewFactor{
+			ID: factorID, UserID: user.ID, FriendlyName: friendlyName, SealedSecret: sealed, KeyID: keyID, CreatedAt: service.dependencies.Now(),
+		}, maximumFactors)
+		return []audit.Event{service.event(ctx, audit.FactorEnrolled, audit.User, user.ID)}, err
+	})
 	if errors.Is(err, ErrFactorNameTaken) || errors.Is(err, ErrTooManyFactors) {
 		return Enrolment{}, err
 	}
@@ -319,15 +326,19 @@ func (service *Service) VerifyFactor(ctx context.Context, caller Caller, factorI
 		return SignedIn{}, ErrMFADisabled
 	}
 	now := service.dependencies.Now()
-	_, err := service.dependencies.Store.VerifyChallenge(ctx, ChallengeAttempt{
-		UserID: caller.UserID, FactorID: factorID, ChallengeID: challengeID, SessionID: caller.SessionID, At: now,
-	}, maximumChallengeAttempts, factorFailureLimit, func(factor StoredFactor) (int64, bool, error) {
+	check := func(factor StoredFactor) (int64, bool, error) {
 		secret, err := service.dependencies.FactorKey.Open(factor.SealedSecret, []byte(factor.ID))
 		if err != nil {
 			return 0, false, fmt.Errorf("open TOTP secret of factor %s: %w", factor.ID, err)
 		}
 		step, matched := totp.Match(secret, strings.TrimSpace(code), now, factor.LastUsedStep)
 		return step, matched, nil
+	}
+	err := service.auditedAttempt(ctx, service.event(ctx, audit.FactorVerified, audit.User, caller.UserID), func(ctx context.Context) error {
+		_, err := service.dependencies.Store.VerifyChallenge(ctx, ChallengeAttempt{
+			UserID: caller.UserID, FactorID: factorID, ChallengeID: challengeID, SessionID: caller.SessionID, At: now,
+		}, maximumChallengeAttempts, factorFailureLimit, check)
+		return err
 	})
 	if errors.Is(err, ErrMFAVerificationFailed) || errors.Is(err, ErrTooManyFactorAttempts) {
 		return SignedIn{}, err
@@ -350,9 +361,10 @@ func (service *Service) Unenrol(ctx context.Context, caller Caller, factorID str
 		return err
 	}
 	if err := requireAAL2(caller, user); err != nil {
+		service.recordRefusal(ctx, audit.FactorRemoved, audit.User, user.ID, err)
 		return err
 	}
-	return service.deleteFactor(ctx, user.ID, factorID)
+	return service.deleteFactor(ctx, audit.User, user.ID, factorID)
 }
 
 // DeleteFactorAsAdmin removes a factor for a user who lost their device; the administrator
@@ -360,13 +372,18 @@ func (service *Service) Unenrol(ctx context.Context, caller Caller, factorID str
 // key is.
 func (service *Service) DeleteFactorAsAdmin(ctx context.Context, userID, factorID string) error {
 	if _, err := service.GetUser(ctx, userID); err != nil {
+		service.recordRefusal(ctx, audit.FactorRemoved, audit.ServiceRole, userID, err)
 		return err
 	}
-	return service.deleteFactor(ctx, userID, factorID)
+	return service.deleteFactor(ctx, audit.ServiceRole, userID, factorID)
 }
 
-func (service *Service) deleteFactor(ctx context.Context, userID, factorID string) error {
-	err := service.dependencies.Store.DeleteFactor(ctx, userID, factorID)
+func (service *Service) deleteFactor(ctx context.Context, actor audit.Actor, userID, factorID string) error {
+	err := service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		err := service.dependencies.Store.DeleteFactor(ctx, userID, factorID)
+		return []audit.Event{service.event(ctx, audit.FactorRemoved, actor, userID)}, err
+	})
+	service.recordRefusal(ctx, audit.FactorRemoved, actor, userID, err)
 	if errors.Is(err, ErrFactorNotFound) {
 		return err
 	}

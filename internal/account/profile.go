@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/emailtemplate"
 )
 
@@ -54,12 +55,22 @@ var (
 // none.
 func (service *Service) UpdateUser(ctx context.Context, caller Caller, update UserUpdate) (UpdatedUser, error) {
 	userID := caller.UserID
+	// A refused request changed neither, unless the email change came first.
+	refuse := func(emailToo bool, err error) {
+		if update.Password != nil {
+			service.recordRefusal(ctx, audit.PasswordChanged, audit.User, userID, err)
+		}
+		if update.Email != nil && emailToo {
+			service.recordRefusal(ctx, audit.EmailChangeRequested, audit.User, userID, err)
+		}
+	}
 	current, err := service.findActiveUser(ctx, userID)
 	if err != nil {
 		return UpdatedUser{}, err
 	}
 	if update.Password != nil || update.Email != nil {
 		if err := requireAAL2(caller, current); err != nil {
+			refuse(true, err)
 			return UpdatedUser{}, err
 		}
 	}
@@ -99,6 +110,7 @@ func (service *Service) UpdateUser(ctx context.Context, caller Caller, update Us
 	// Checked after the fields, so that a refused field does not use up the proof.
 	if (update.Password != nil || update.Email != nil) && !current.IsAnonymous {
 		if err := service.requireFreshProof(ctx, caller, current, update); err != nil {
+			refuse(true, err)
 			return UpdatedUser{}, err
 		}
 	}
@@ -107,6 +119,7 @@ func (service *Service) UpdateUser(ctx context.Context, caller Caller, update Us
 	// was sent less than a minute ago.
 	if newEmail != "" && newEmail != current.Email {
 		if err := service.requestEmailChange(ctx, current, newEmail, page); err != nil {
+			refuse(true, err)
 			return UpdatedUser{}, err
 		}
 	}
@@ -124,6 +137,7 @@ func (service *Service) UpdateUser(ctx context.Context, caller Caller, update Us
 	if update.Password != nil {
 		// A password changed together with the email keeps the change just requested.
 		if applicationSession, err = service.changePassword(ctx, caller, *update.Password, update.Email == nil); err != nil {
+			refuse(false, err)
 			return UpdatedUser{}, err
 		}
 	}
@@ -258,11 +272,14 @@ func (service *Service) requestEmailChange(ctx context.Context, current User, ne
 		}
 	}
 	now := service.dependencies.Now()
-	_, err = service.dependencies.Store.UpdateUser(ctx, current.ID, func(stored *StoredUser) error {
-		// A new request starts over: a confirmation of an earlier one no longer counts.
-		stored.NewEmail, stored.EmailChangeConfirmedBy = newEmail, ""
-		return nil
-	}, now)
+	err = service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		_, err := service.dependencies.Store.UpdateUser(ctx, current.ID, func(stored *StoredUser) error {
+			// A new request starts over: a confirmation of an earlier one no longer counts.
+			stored.NewEmail, stored.EmailChangeConfirmedBy = newEmail, ""
+			return nil
+		}, now)
+		return []audit.Event{service.event(ctx, audit.EmailChangeRequested, audit.User, current.ID)}, err
+	})
 	if err != nil {
 		return fmt.Errorf("record pending email: %w", err)
 	}

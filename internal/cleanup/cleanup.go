@@ -27,6 +27,8 @@ type Policy struct {
 	// UnconfirmedCreatedBefore: users created before this time who never confirmed their
 	// address nor signed in are deleted. The zero time keeps them.
 	UnconfirmedCreatedBefore time.Time
+	// AuditedBefore: events of the audit log older than this are purged. The zero time keeps them.
+	AuditedBefore time.Time
 }
 
 // Result counts the rows a run deleted.
@@ -44,6 +46,8 @@ type Result struct {
 	// tables reference them without ON DELETE CASCADE.
 	UnconfirmedUsers     int64
 	KeptUnconfirmedUsers int64
+	// AuditEvents were purged from the audit log.
+	AuditEvents int64
 }
 
 // Store deletes the rows a policy designates.
@@ -58,6 +62,8 @@ type Cleaner struct {
 	// UnconfirmedUserRetention is how long an account that never confirmed its address nor
 	// signed in is kept; zero keeps such accounts.
 	UnconfirmedUserRetention time.Duration
+	// AuditRetention is how long an event of the audit log is kept; zero keeps them all.
+	AuditRetention time.Duration
 }
 
 // Policy gives the policy of a run at now.
@@ -65,6 +71,9 @@ func (cleaner Cleaner) Policy(now time.Time) Policy {
 	policy := Policy{Now: now, EndedBefore: now.Add(-Grace)}
 	if cleaner.UnconfirmedUserRetention > 0 {
 		policy.UnconfirmedCreatedBefore = now.Add(-cleaner.UnconfirmedUserRetention)
+	}
+	if cleaner.AuditRetention > 0 {
+		policy.AuditedBefore = now.Add(-cleaner.AuditRetention)
 	}
 	return policy
 }
@@ -85,7 +94,7 @@ func (cleaner Cleaner) RunOnce(ctx context.Context) {
 			"one_time_tokens", result.OneTimeTokens, "oauth_flows", result.OAuthFlows,
 			"oauth_codes", result.OAuthCodes, "mfa_challenges", result.Challenges,
 			"password_failures", result.PasswordFailures, "email_deliveries", result.EmailDeliveries,
-			"unconfirmed_users", result.UnconfirmedUsers)
+			"unconfirmed_users", result.UnconfirmedUsers, "audit_events", result.AuditEvents)
 	}
 	if result.KeptUnconfirmedUsers > 0 {
 		slog.WarnContext(ctx, "cleanup kept unconfirmed users that rows of other tables reference without ON DELETE CASCADE",

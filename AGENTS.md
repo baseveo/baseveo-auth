@@ -27,6 +27,7 @@ Baseveo's Go authentication service: sign-up, password sign-in, sessions, JWT. A
 - `internal/accesstoken`: issuing and verifying access tokens with a hybrid ML-DSA-65 + Ed25519 signature (baseveo-go's `accesstoken` package), JWKS and the `generate-signing-key` subcommand
 - `internal/oauth`: OAuth providers: Google and GitHub, and generic OpenID Connect providers configured by their issuer (`oidc.go`: discovery, ID token checks; `jwk.go`: provider keys), on which Apple (`apple.go`) and Microsoft (`microsoft.go`) are built through `oidcQuirks`
 - `internal/captcha`: checks a CAPTCHA token with Turnstile or hCaptcha. A new public route that creates an account, checks a password or sends an email embeds `captchaField` in its body and calls `passesCaptcha` as soon as it is decoded
+- `internal/audit`: the events of the audit log and their export; `internal/account/audit.go` records them
 - `internal/postgres`: `account.Store` implementation, SQL migrations embedded in `migrations/`, applied at startup
 - `internal/cleanup`: hourly deletion of expired tokens, ended sessions and never-confirmed accounts; the SQL is in `internal/postgres/cleanup.go`
 - `internal/health`: `GET /healthz`, with the version the service was built as; `GET /readyz` comes from baseveo-go's `readiness`
@@ -39,5 +40,6 @@ Baseveo's Go authentication service: sign-up, password sign-in, sessions, JWT. A
 - A new migration is a new `NNNN_name.sql` file; never change a migration that has already shipped.
 - The migration runner (`migrate`) and the closest accepted value to a mistyped one (`suggest`) come from `github.com/baseveo/baseveo-go`, vendored in `vendor/`: after a new baseveo-go tag, `go get github.com/baseveo/baseveo-go@<tag> && go mod tidy && go mod vendor`.
 - Every route except `GET /healthz` and `GET /readyz` registers on the `api` mux, wrapped by `gatewayauth` (baseveo-go): nothing else on the root mux, otherwise the route accepts identity headers from anyone.
+- A change to an account goes through `Service.audited` (or `auditedAttempt` when a refusal writes something too), which records its event in the same transaction; a refusal goes through `recordRefusal`. Events hold values of closed lists and IDs only. A new refusal error is listed in `refusals`, a new event in the README.
 - The same errors for an unknown email and a wrong password: do not reveal which accounts exist at sign-in.
 - A precise error reason (`reason`) only when it reveals nothing about other accounts: never for an address and a six-digit code (`ErrWrongCode`), nor for an unknown email and a wrong password (`invalid_credentials`). The one exception is `too_many_code_attempts`, which only a caller who already knows the address and sends codes for it can see.

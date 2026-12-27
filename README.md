@@ -216,6 +216,44 @@ A sign-out, a ban, a deletion and a password change are written to PostgreSQL be
 
 An account change by `service_role` and the end of the sessions are one transaction.
 
+## Audit log
+
+The table `auth.audit_events` keeps what happened to accounts, for whoever investigates an intrusion: one row per event, with
+
+- `id`, which grows, and `occurred_at`, in UTC;
+- `event` and `outcome`, `success` or `refused`, then with a `reason`, mostly those of "Errors";
+- `actor_type`: `user`, the account's own user; `client`, a request that has not proved who it comes from; `service_role`; or `system`, the service itself. The `service_role` key is shared by Studio and the application's servers, so the log does not tell which person used it;
+- `user_id`, the account concerned, when known. It stays after the account is deleted;
+- `request_id`, the gateway's, which finds the request in the logs.
+
+| `event` | When |
+| --- | --- |
+| `sign_up`, `sign_in`, `sign_out` | By any method. Renewing a session is not recorded |
+| `session_revoked` | A refresh token was used twice, so its session was ended |
+| `password_recovery_requested`, `password_recovery_used` | A reset email was asked for an existing account; its link or code opened a session |
+| `password_changed`, `email_confirmed`, `email_change_requested`, `email_changed`, `identity_linked` | By the user, or by `service_role` for the first and the fourth. `identity_linked`: an OAuth account was linked |
+| `factor_enrolled`, `factor_verified`, `factor_removed`, `recovery_codes_generated`, `recovery_code_used` | Second factors |
+| `user_created`, `user_invited`, `user_updated`, `user_banned`, `user_unbanned`, `user_deleted`, `link_generated` | Administration. `user_updated` covers metadata and a confirmed address. The cleanup records the accounts it deletes, as `system` |
+| `admin_access` | Always `refused`: an administration route was called without the `service_role` key |
+
+It never holds a password, a token, a code, an email address, metadata or any other text a client sent. A mistake in a form, such as a password that is too short, is not an event. Reading users is not recorded.
+
+**Failures.** A change and its event are one transaction: if the event cannot be written, the change is undone and the request answers 500. A refusal stands even if its event cannot be written; the service's own logs then say so.
+
+**Reading and exporting.** No route gives the log, not even to `service_role`, whose key too many programs hold. Whoever may run a command in the service's container exports it, as [JSON Lines](https://jsonlines.org/) or CSV; in CSV, a value that a spreadsheet would run as a formula starts with `'`:
+
+```bash
+auth audit export > audit.jsonl
+auth audit export --format csv > audit.csv
+auth audit export --after 1042 >> audit.jsonl   # only the events after the one of id 1042
+```
+
+Whoever controls the database can alter the log. For a copy they cannot reach, run the last command regularly with the last `id` exported and send the result to a storage that only accepts additions; no event is missed or repeated between two exports.
+
+**Retention.** Events are purged after `AUDIT_RETENTION`, 180 days by default: enough to notice an intrusion and trace it back, without keeping data about people longer than that needs. The table accepts no change and no other deletion, not even from the service, and the purge never takes an event of the last 30 days.
+
+**Upgrading** creates the table, empty: earlier events are not rebuilt. An earlier version of the service ignores it.
+
 ## Metadata in policies
 
 `user_metadata`, which the user writes, and `app_metadata`, which only `service_role` writes, are also claims of the access token. A change only shows up there when the session is refreshed. `app_metadata` contains `provider` (first sign-in method: `email`, `google`, `github`, `apple`, `microsoft`, the name of an OpenID Connect provider) and `providers` (all those used), maintained by the service. RLS policies read both through `baseveo.user_metadata()` and `baseveo.app_metadata()`. Only `app_metadata` is suitable for access decisions. They also read all claims through `baseveo.jwt()`, the session's level through `baseveo.aal()` and anonymity through `baseveo.is_anonymous()`: `USING (baseveo.aal() = 'aal2')` requires a second factor.
@@ -230,6 +268,8 @@ The service deletes the rows it no longer needs at startup, then every hour:
 - what became of each email, 24 hours after it was sent or given up, or after its link expired;
 - sessions revoked more than 24 hours ago, and sessions whose refresh tokens have all been deleted. Those of server-rendered applications have no refresh token: they are deleted 24 hours after their end, `SSR_SESSION_LIFETIME`;
 - accounts that never confirmed their address nor signed in, only when `UNCONFIRMED_USER_RETENTION` is set (for example `168h`, 7 days): created more than that long ago and without a link still valid, so that an address used for a sign-up its owner never confirmed, or for an invitation never accepted, becomes free again. By default the service keeps them, since deleting accounts is the operator's choice; `GET /admin/users` lists them. Anonymous and soft-deleted users stay. An account that a table of the application references without `ON DELETE CASCADE` is kept, with a warning in the logs.
+
+It also purges the audit log, see "Audit log".
 
 Each run logs how many rows it deleted. A failed run is logged and tried again an hour later.
 
@@ -435,6 +475,7 @@ On first sign-in, an existing account with the same address receives the provide
 | `CAPTCHA_PROVIDER` | empty: no CAPTCHA | `turnstile` or `hcaptcha`, see "CAPTCHA" |
 | `CAPTCHA_SECRET` | required with a provider | The provider's secret key, not the site key that the page shows |
 | `CAPTCHA_TIMEOUT` | `5s` | Longest wait for the provider's verdict |
+| `AUDIT_RETENTION` | `4320h`: 180 days | How long the audit log keeps an event, at least `720h`; `0` keeps them all. See "Audit log" |
 | `PORT` | `8001` | Listening port |
 
 ## Running

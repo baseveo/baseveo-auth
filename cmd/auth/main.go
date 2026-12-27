@@ -92,6 +92,14 @@ func main() {
 		}
 		return
 	}
+	// "auth audit export" writes the audit log to the standard output.
+	if len(os.Args) >= 2 && os.Args[1] == "audit" {
+		if err := runAudit(os.Args[2:]); err != nil {
+			slog.Error("audit", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// "auth healthcheck" tells whether the service running in the same container is ready: the
 	// image holds no other program to ask it.
 	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
@@ -233,7 +241,7 @@ func run() error {
 
 	// Expired tokens, ended sessions and never-confirmed accounts are deleted at startup, then
 	// every hour. The pool closes only once the cleanup has returned.
-	cleaner := cleanup.Cleaner{Store: store, Now: time.Now, UnconfirmedUserRetention: settings.UnconfirmedUserRetention}
+	cleaner := cleanup.Cleaner{Store: store, Now: time.Now, UnconfirmedUserRetention: settings.UnconfirmedUserRetention, AuditRetention: settings.AuditRetention}
 	cleanupContext, stopCleanup := context.WithCancel(signalContext)
 	cleanupDone := make(chan struct{})
 	go func() {
