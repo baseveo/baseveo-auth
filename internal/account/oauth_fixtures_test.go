@@ -1,11 +1,14 @@
 package account_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -113,8 +116,13 @@ func finishOAuth(t *testing.T, fixture fixture) string {
 // memoryOAuth holds the OAuth state of a memoryStore, behind the store's mutex.
 type memoryOAuth struct {
 	flows      map[string]account.OAuthFlow
-	identities map[string]string
+	identities map[string]*memoryIdentity
 	authCodes  map[string]*memoryAuthCode
+}
+
+type memoryIdentity struct {
+	account.Identity
+	userID string
 }
 
 type memoryAuthCode struct {
@@ -127,7 +135,7 @@ type memoryAuthCode struct {
 func newMemoryOAuth() memoryOAuth {
 	return memoryOAuth{
 		flows:      map[string]account.OAuthFlow{},
-		identities: map[string]string{},
+		identities: map[string]*memoryIdentity{},
 		authCodes:  map[string]*memoryAuthCode{},
 	}
 }
@@ -155,14 +163,28 @@ func (store *memoryStore) TakeOAuthFlow(_ context.Context, stateHash []byte, now
 	return flow, nil
 }
 
-func (store *memoryStore) SignInIdentity(_ context.Context, provider, providerUserID string, _ time.Time) (string, error) {
+func (store *memoryStore) SignInIdentity(_ context.Context, provider, providerUserID string, signedInAt time.Time) (string, error) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
-	userID, found := store.oauth.identities[identityKey(provider, providerUserID)]
+	identity, found := store.oauth.identities[identityKey(provider, providerUserID)]
 	if !found {
 		return "", account.ErrUserNotFound
 	}
-	return userID, nil
+	identity.LastSignInAt = signedInAt
+	return identity.userID, nil
+}
+
+// withIdentities gives user the OAuth accounts linked to them. The caller holds the mutex.
+func (store *memoryStore) withIdentities(user account.User) account.User {
+	for _, identity := range store.oauth.identities {
+		if identity.userID == user.ID {
+			user.Identities = append(user.Identities, identity.Identity)
+		}
+	}
+	slices.SortFunc(user.Identities, func(first, second account.Identity) int {
+		return cmp.Or(first.CreatedAt.Compare(second.CreatedAt), strings.Compare(first.Provider, second.Provider))
+	})
+	return user
 }
 
 func (store *memoryStore) LinkIdentity(_ context.Context, identity account.NewIdentity) error {
@@ -170,7 +192,10 @@ func (store *memoryStore) LinkIdentity(_ context.Context, identity account.NewId
 	defer store.mutex.Unlock()
 	key := identityKey(identity.Provider, identity.ProviderUserID)
 	if _, found := store.oauth.identities[key]; !found {
-		store.oauth.identities[key] = identity.UserID
+		store.oauth.identities[key] = &memoryIdentity{
+			userID:   identity.UserID,
+			Identity: account.Identity{Provider: identity.Provider, CreatedAt: identity.SignedInAt, LastSignInAt: identity.SignedInAt},
+		}
 	}
 	return nil
 }

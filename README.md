@@ -34,7 +34,7 @@ Routes have no prefix: the gateway publishes the service under `/auth/v1` and re
 | `GET /recovery-codes` | `Authorization` header | 200 and `{"remaining", "created_at"}` |
 | `POST /recovery-codes/verify` | `Authorization` header, `{"code"}` | 200 and an `aal2` session |
 | `GET /settings` | `anon` key | 200 and `{"providers", "signup_enabled", "email_enabled", "email_confirmation_required", "mfa_enabled", "anonymous_sign_in_enabled", "password_min_length"}` |
-| `GET /admin/users?page=1&per_page=50&email=&anonymous=` | `service_role` key | 200 and `{"users", "total"}` |
+| `GET /admin/users?page=1&per_page=50&email=&anonymous=&banned=&provider=&sort=created_at&order=desc` | `service_role` key | 200 and `{"users", "total"}` |
 | `POST /admin/users` | `service_role` key, `{"email", "password"}` | 201 and the user, without a session |
 | `GET /admin/users/{id}` | `service_role` key | 200 and the user, even if soft-deleted |
 | `PUT /admin/users/{id}` | `service_role` key, `{"email", "password", "email_confirm", "user_metadata", "app_metadata", "ban_duration"}` | 200 and the user |
@@ -49,7 +49,15 @@ Routes have no prefix: the gateway publishes the service under `/auth/v1` and re
 | `GET /healthz` | | 200 and `{"service":"auth","status":"ok","version"}`: the release tag, or `dev` for a local build; through the gateway, `GET /auth/v1/healthz` with an API key |
 | `GET /readyz` | | Whether the service can serve requests now: 200, or 503 when the database does not answer, see [Readiness](#readiness) |
 
-The `/admin` and `/invite` routes serve Studio and server code. They only accept the `service_role` role, read from the `X-Baseveo-Role` header set by the gateway: 401 `missing_identity` without this header, 403 `forbidden` for `anon` or a signed-in user. The list goes from newest to oldest; `email` filters on part of the address, case-insensitively; `anonymous=true` keeps only anonymous users, `false` only the others; `per_page` is at most 1000. Creating a user applies the same rules as sign-up. Deleting a user deletes their sessions: their refresh tokens stop working, but their access tokens stay valid until they expire.
+The `/admin` and `/invite` routes serve Studio and server code. They only accept the `service_role` role, read from the `X-Baseveo-Role` header set by the gateway: 401 `missing_identity` without this header, 403 `forbidden` for `anon` or a signed-in user. `per_page` is at most 1000. A user of these routes also has `identities`, their accounts at OAuth providers, oldest first: `[{"provider", "created_at", "last_sign_in_at"}]`, never who they are there. Creating a user applies the same rules as sign-up. Deleting a user deletes their sessions: their refresh tokens stop working, but their access tokens stay valid until they expire.
+
+The list of users takes these parameters, all optional; `total` counts the users that pass every filter:
+
+- `email` keeps the addresses that contain this text, case-insensitively;
+- `anonymous`: `true` keeps only anonymous users, `false` only the others;
+- `banned`: `true` keeps the users banned at this moment, `false` the others, including those whose ban has ended;
+- `provider`: the name of a configured OAuth provider keeps the users with an identity there; `email` keeps those without any identity who have a password or a confirmed address. Any other name answers `unsupported_provider`;
+- `sort`: `created_at` (default), `last_sign_in_at` or `email`, with `order`: `desc` (default) or `asc`, which is its exact reverse. Equal users are ordered by `id`. A user who never signed in counts as the earliest to have done so, and one without an address comes after the last address.
 
 Access tokens are checked by signature alone, without a database lookup, so signing out, banning a user or deleting them ends their sessions but not the access tokens already issued: those stay valid until they expire, 15 minutes by default (`ACCESS_TOKEN_LIFETIME`). Shorten that lifetime when a ban or sign-out must take effect sooner.
 
@@ -208,7 +216,7 @@ Error format: `{"error", "message"}`, plus optional fields that only appear when
 
 | `error` | `reason` |
 | --- | --- |
-| `invalid_request` | `invalid_json`, `unknown_field`, `invalid_field_type`, `body_too_large` (status 413, over 1 MiB), `unknown_link_type`, `invalid_field_combination`, `invalid_code_challenge`, `invalid_integer`, `empty_update`, `metadata_too_large`, `reserved_metadata_key`, `unknown_scope`, `invalid_duration`, `invalid_boolean`, `unknown_factor_type`, `friendly_name_too_long`, `missing_application_key` |
+| `invalid_request` | `invalid_json`, `unknown_field`, `invalid_field_type`, `body_too_large` (status 413, over 1 MiB), `unknown_link_type`, `invalid_field_combination`, `invalid_code_challenge`, `invalid_integer`, `empty_update`, `metadata_too_large`, `reserved_metadata_key`, `unknown_scope`, `invalid_duration`, `invalid_boolean`, `unknown_value`, `unknown_factor_type`, `friendly_name_too_long`, `missing_application_key` |
 | `mfa_verification_failed` | `unknown_challenge` (unknown challenge, or one from another factor or another session), `challenge_expired`, `challenge_used`, `too_many_attempts`, `invalid_code` (wrong code or one already accepted, TOTP or recovery code) |
 | `rate_limited` | `email_sent_recently`, `too_many_code_attempts` (see "Emails"), `too_many_factor_attempts` (see "Second factor"), `too_many_sign_in_attempts` (below); status 429, with `Retry-After` |
 | `invalid_grant` | `invalid_credentials` (unknown email or wrong password, without distinction), `unknown_refresh_token`, `refresh_token_expired`, `refresh_token_reused` (the session is then closed), `session_revoked` (also for a sign-in under way, see "Revocation"), `invalid_auth_code`, `code_verifier_mismatch`, `user_not_found` (account deleted between the OAuth code and its exchange) |

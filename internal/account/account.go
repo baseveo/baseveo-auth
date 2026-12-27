@@ -116,9 +116,18 @@ type User struct {
 	IsAnonymous bool
 	// Factors are the user's second factors, oldest first.
 	Factors []Factor
+	// Identities are the user's accounts at OAuth providers, oldest first.
+	Identities []Identity
 	// SessionEpoch changes whenever sessions of the user are ended together. A sign-in passes it on
 	// in NewSession.
 	SessionEpoch int64
+}
+
+// Identity is a user's account at an OAuth provider. Who they are there stays in the store.
+type Identity struct {
+	Provider     string
+	CreatedAt    time.Time
+	LastSignInAt time.Time
 }
 
 // hasVerifiedFactor reports whether the user can reach aal2.
@@ -278,16 +287,6 @@ type UsedAuthCode struct {
 	CodeChallenge string
 }
 
-// UserQuery selects a page of users, newest first. Softly deleted users are left out.
-type UserQuery struct {
-	// EmailContains keeps the users whose email holds this lowercase text; empty keeps all.
-	EmailContains string
-	// Anonymous keeps only anonymous users when true, only the others when false; nil keeps all.
-	Anonymous *bool
-	Limit     int
-	Offset    int
-}
-
 // UsersPage is one page of users with the number of users the query matches in all.
 type UsersPage struct {
 	Users []User
@@ -324,7 +323,7 @@ type Store interface {
 	DeleteIdentities(ctx context.Context, userID string) error
 	// DeleteOneTimeTokens removes the user's unused one-time tokens of this purpose.
 	DeleteOneTimeTokens(ctx context.Context, userID string, purpose Purpose) error
-	// ListUsers returns the users the query selects, newest first, then by ID.
+	// ListUsers returns the users the query selects, in its order; equal users are ordered by ID.
 	ListUsers(ctx context.Context, query UserQuery) (UsersPage, error)
 	// DeleteUser removes the user with their sessions and refresh tokens. It returns
 	// ErrUserNotFound when no user has this ID, including when the ID is not a valid one.
