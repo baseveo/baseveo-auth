@@ -210,8 +210,9 @@ func (handler *Handler) unenrol(writer http.ResponseWriter, request *http.Reques
 func (handler *Handler) signInAnonymously(writer http.ResponseWriter, request *http.Request) {
 	var body struct {
 		Data Metadata `json:"data"`
+		captchaField
 	}
-	if !bodyDecoder.Decode(writer, request, &body) {
+	if !bodyDecoder.Decode(writer, request, &body) || !handler.passesCaptcha(writer, request, body.captchaField) {
 		return
 	}
 

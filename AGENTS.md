@@ -26,6 +26,7 @@ Baseveo's Go authentication service: sign-up, password sign-in, sessions, JWT. A
 - `internal/mfakeys`: rotation of `MFA_ENCRYPTION_KEY`: the keys still needed, checked at startup, and resealing the TOTP secrets
 - `internal/accesstoken`: issuing and verifying access tokens with a hybrid ML-DSA-65 + Ed25519 signature (baseveo-go's `accesstoken` package), JWKS and the `generate-signing-key` subcommand
 - `internal/oauth`: OAuth providers: Google and GitHub, and generic OpenID Connect providers configured by their issuer (`oidc.go`: discovery, ID token checks; `jwk.go`: provider keys), on which Apple (`apple.go`) and Microsoft (`microsoft.go`) are built through `oidcQuirks`
+- `internal/captcha`: checks a CAPTCHA token with Turnstile or hCaptcha. A new public route that creates an account, checks a password or sends an email embeds `captchaField` in its body and calls `passesCaptcha` as soon as it is decoded
 - `internal/postgres`: `account.Store` implementation, SQL migrations embedded in `migrations/`, applied at startup
 - `internal/cleanup`: hourly deletion of expired tokens, ended sessions and never-confirmed accounts; the SQL is in `internal/postgres/cleanup.go`
 - `internal/health`: `GET /healthz`, with the version the service was built as; `GET /readyz` comes from baseveo-go's `readiness`

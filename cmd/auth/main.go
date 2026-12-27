@@ -17,6 +17,7 @@ import (
 
 	"github.com/baseveo/baseveo-auth/internal/accesstoken"
 	"github.com/baseveo/baseveo-auth/internal/account"
+	"github.com/baseveo/baseveo-auth/internal/captcha"
 	"github.com/baseveo/baseveo-auth/internal/cleanup"
 	"github.com/baseveo/baseveo-auth/internal/config"
 	"github.com/baseveo/baseveo-auth/internal/encryption"
@@ -189,6 +190,13 @@ func run() error {
 		dependencies.EmailTemplates = settings.Email.Templates
 	} else {
 		slog.Warn("SMTP_HOST is not set: email confirmation, password recovery and magic links are off, and sign-up tells whether an address already has an account")
+	}
+	if settings.Captcha != nil {
+		verifier, err := captcha.NewVerifier(settings.Captcha.Provider, settings.Captcha.Secret, oauth.NewHTTPClient(settings.Captcha.Timeout))
+		if err != nil {
+			return fmt.Errorf("create CAPTCHA verifier: %w", err)
+		}
+		dependencies.Captcha = verifier
 	}
 	dependencies.SiteURL = settings.SiteURL
 	dependencies.AdditionalRedirectURLs = settings.AdditionalRedirectURLs

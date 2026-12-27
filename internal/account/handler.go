@@ -72,6 +72,7 @@ func (handler *Handler) Register(router *http.ServeMux) {
 type credentialsRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
+	captchaField
 }
 
 type signUpRequest struct {
@@ -81,6 +82,7 @@ type signUpRequest struct {
 	Data Metadata `json:"data"`
 	// RedirectTo is the page the confirmation link opens instead of SITE_URL.
 	RedirectTo string `json:"redirect_to"`
+	captchaField
 }
 
 type refreshRequest struct {
@@ -104,6 +106,7 @@ type verifyRequest struct {
 type emailRequest struct {
 	Email      string `json:"email"`
 	RedirectTo string `json:"redirect_to"`
+	captchaField
 }
 
 type magicLinkRequest struct {
@@ -113,6 +116,7 @@ type magicLinkRequest struct {
 	// Data becomes the user_metadata of a user created here.
 	Data       Metadata `json:"data"`
 	RedirectTo string   `json:"redirect_to"`
+	captchaField
 }
 
 type updateUserRequest struct {
@@ -157,6 +161,8 @@ type settingsResponse struct {
 	MFAEnabled                bool     `json:"mfa_enabled"`
 	AnonymousSignInEnabled    bool     `json:"anonymous_sign_in_enabled"`
 	PasswordMinLength         int      `json:"password_min_length"`
+	// Captcha is null when no CAPTCHA is required.
+	Captcha *CaptchaSettings `json:"captcha"`
 }
 
 type confirmationSentResponse struct {
@@ -225,7 +231,7 @@ func writeWeakPassword(writer http.ResponseWriter, err error) {
 
 func (handler *Handler) signUp(writer http.ResponseWriter, request *http.Request) {
 	var body signUpRequest
-	if !bodyDecoder.Decode(writer, request, &body) {
+	if !bodyDecoder.Decode(writer, request, &body) || !handler.passesCaptcha(writer, request, body.captchaField) {
 		return
 	}
 
@@ -269,7 +275,7 @@ func (handler *Handler) token(writer http.ResponseWriter, request *http.Request)
 	switch grantType {
 	case "password":
 		var body credentialsRequest
-		if !bodyDecoder.Decode(writer, request, &body) {
+		if !bodyDecoder.Decode(writer, request, &body) || !handler.passesCaptcha(writer, request, body.captchaField) {
 			return
 		}
 		signedIn, err = handler.serviceFor(request).SignInWithPassword(request.Context(), body.Email, body.Password)
@@ -504,7 +510,7 @@ func writeTooManyCodeAttempts(writer http.ResponseWriter, err error) {
 
 func (handler *Handler) resend(writer http.ResponseWriter, request *http.Request) {
 	var body emailRequest
-	if !bodyDecoder.Decode(writer, request, &body) {
+	if !bodyDecoder.Decode(writer, request, &body) || !handler.passesCaptcha(writer, request, body.captchaField) {
 		return
 	}
 	writeEmailResult(writer, request, handler.service.ResendConfirmation(request.Context(), body.Email, body.RedirectTo))
@@ -512,7 +518,7 @@ func (handler *Handler) resend(writer http.ResponseWriter, request *http.Request
 
 func (handler *Handler) recover(writer http.ResponseWriter, request *http.Request) {
 	var body emailRequest
-	if !bodyDecoder.Decode(writer, request, &body) {
+	if !bodyDecoder.Decode(writer, request, &body) || !handler.passesCaptcha(writer, request, body.captchaField) {
 		return
 	}
 	writeEmailResult(writer, request, handler.service.RequestPasswordRecovery(request.Context(), body.Email, body.RedirectTo))
@@ -520,7 +526,7 @@ func (handler *Handler) recover(writer http.ResponseWriter, request *http.Reques
 
 func (handler *Handler) requestMagicLink(writer http.ResponseWriter, request *http.Request) {
 	var body magicLinkRequest
-	if !bodyDecoder.Decode(writer, request, &body) {
+	if !bodyDecoder.Decode(writer, request, &body) || !handler.passesCaptcha(writer, request, body.captchaField) {
 		return
 	}
 	createUser := body.CreateUser == nil || *body.CreateUser

@@ -90,6 +90,9 @@ type Dependencies struct {
 	// SecureEmailChangeDisabled lets the new address alone confirm an email change, with a
 	// notice to the current one. By default both addresses must confirm it.
 	SecureEmailChangeDisabled bool
+	// Captcha protects the routes that create accounts, check passwords or send emails; nil
+	// means no CAPTCHA.
+	Captcha CaptchaVerifier
 }
 
 // SignedIn is the result of a successful authentication.
