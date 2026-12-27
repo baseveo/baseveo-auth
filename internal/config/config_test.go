@@ -726,3 +726,44 @@ func TestTheEmailQueueHasDefaultLimitsAndAKeyThatFollowsTheSigningKey(t *testing
 	assert.Equal(t, 2, again.Email.Concurrency)
 	assert.Equal(t, settings.Email.QueueKey.ID(), again.Email.QueueKey.ID())
 }
+
+// captchaEnvironment is a valid environment with the values of a CAPTCHA.
+func captchaEnvironment(values map[string]string) func(string) (string, bool) {
+	complete := map[string]string{"DATABASE_URL": "postgres://localhost/baseveo", "JWT_SIGNING_KEY": validSigningKey, "GATEWAY_SECRET": validGatewaySecret}
+	maps.Copy(complete, values)
+	return environment(complete)
+}
+
+func TestLoadReadsTheCaptchaSettings(t *testing.T) {
+	off, err := config.Load(captchaEnvironment(nil))
+	require.NoError(t, err)
+	byDefault, err := config.Load(captchaEnvironment(map[string]string{"CAPTCHA_PROVIDER": "turnstile", "CAPTCHA_SECRET": "the-secret"}))
+	require.NoError(t, err)
+	chosen, err := config.Load(captchaEnvironment(map[string]string{"CAPTCHA_PROVIDER": "hcaptcha", "CAPTCHA_SECRET": "the-secret", "CAPTCHA_TIMEOUT": "2s"}))
+	require.NoError(t, err)
+
+	assert.Nil(t, off.Captcha)
+	assert.Equal(t, &config.CaptchaConfig{Provider: "turnstile", Secret: "the-secret", Timeout: 5 * time.Second}, byDefault.Captcha)
+	assert.Equal(t, &config.CaptchaConfig{Provider: "hcaptcha", Secret: "the-secret", Timeout: 2 * time.Second}, chosen.Captcha)
+}
+
+func TestLoadRefusesAnIncompleteCaptcha(t *testing.T) {
+	tests := []struct {
+		name     string
+		values   map[string]string
+		expected string
+	}{
+		{name: "unknown provider", values: map[string]string{"CAPTCHA_PROVIDER": "turnstyle", "CAPTCHA_SECRET": "the-secret"}, expected: "CAPTCHA_PROVIDER must be turnstile or hcaptcha: did you mean turnstile?"},
+		{name: "no secret", values: map[string]string{"CAPTCHA_PROVIDER": "turnstile"}, expected: "CAPTCHA_SECRET is required"},
+		{name: "no provider", values: map[string]string{"CAPTCHA_SECRET": "the-secret"}, expected: "CAPTCHA_SECRET is set without CAPTCHA_PROVIDER"},
+		{name: "unusable timeout", values: map[string]string{"CAPTCHA_PROVIDER": "turnstile", "CAPTCHA_SECRET": "the-secret", "CAPTCHA_TIMEOUT": "0s"}, expected: "CAPTCHA_TIMEOUT"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := config.Load(captchaEnvironment(test.values))
+
+			require.ErrorContains(t, err, test.expected)
+			assert.NotContains(t, err.Error(), "the-secret")
+		})
+	}
+}

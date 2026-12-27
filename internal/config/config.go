@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/baseveo/baseveo-auth/internal/account"
+	"github.com/baseveo/baseveo-auth/internal/captcha"
 	"github.com/baseveo/baseveo-auth/internal/emailtemplate"
 	"github.com/baseveo/baseveo-auth/internal/encryption"
 	"github.com/baseveo/baseveo-auth/internal/mail"
 	"github.com/baseveo/baseveo-auth/internal/oauth"
 	basetoken "github.com/baseveo/baseveo-go/accesstoken"
 	"github.com/baseveo/baseveo-go/gatewayauth"
+	"github.com/baseveo/baseveo-go/suggest"
 )
 
 // Config holds the auth service settings.
@@ -66,6 +68,17 @@ type Config struct {
 	// UnconfirmedUserRetention is how long an account that never confirmed its address nor
 	// signed in is kept; zero keeps such accounts.
 	UnconfirmedUserRetention time.Duration
+	// Captcha is nil when CAPTCHA_PROVIDER is not set: no route asks for a CAPTCHA.
+	Captcha *CaptchaConfig
+}
+
+// CaptchaConfig holds the settings of the CAPTCHA of the public routes.
+type CaptchaConfig struct {
+	// Provider is one of captcha.Providers.
+	Provider string
+	Secret   string
+	// Timeout bounds each check with the provider, while the user waits.
+	Timeout time.Duration
 }
 
 // minimumUnconfirmedUserRetention is the lowest value of UNCONFIRMED_USER_RETENTION other than
@@ -241,6 +254,9 @@ func LoadFrom(lookup func(string) (string, bool), readFile func(string) ([]byte,
 		problems = append(problems, err)
 	}
 
+	captchaSettings, captchaProblems := loadCaptcha(lookup)
+	problems = append(problems, captchaProblems...)
+
 	if len(problems) > 0 {
 		return Config{}, errors.Join(problems...)
 	}
@@ -266,7 +282,41 @@ func LoadFrom(lookup func(string) (string, bool), readFile func(string) ([]byte,
 		PasswordMinLength:        passwordMinLength,
 		SecureEmailChangeEnabled: secureEmailChangeEnabled,
 		UnconfirmedUserRetention: unconfirmedUserRetention,
+		Captcha:                  captchaSettings,
 	}, nil
+}
+
+// loadCaptcha reads CAPTCHA_PROVIDER, _SECRET and _TIMEOUT. A secret without a provider is a
+// mistake: the operator believes that the routes are protected.
+func loadCaptcha(lookup func(string) (string, bool)) (*CaptchaConfig, []error) {
+	provider := valueOr(lookup, "CAPTCHA_PROVIDER", "")
+	secret := valueOr(lookup, "CAPTCHA_SECRET", "")
+	if provider == "" {
+		if secret != "" {
+			return nil, []error{errors.New("CAPTCHA_SECRET is set without CAPTCHA_PROVIDER: no route would ask for a CAPTCHA")}
+		}
+		return nil, nil
+	}
+
+	var problems []error
+	if !slices.Contains(captcha.Providers, provider) {
+		problem := "CAPTCHA_PROVIDER must be " + strings.Join(captcha.Providers, " or ")
+		if closest := suggest.Closest(provider, captcha.Providers); closest != "" {
+			problem += fmt.Sprintf(": did you mean %s?", closest)
+		}
+		problems = append(problems, errors.New(problem))
+	}
+	if secret == "" {
+		problems = append(problems, errors.New("CAPTCHA_SECRET is required with CAPTCHA_PROVIDER: it is the secret key that the provider gives with the site key"))
+	}
+	timeout, err := durationOr(lookup, "CAPTCHA_TIMEOUT", 5*time.Second)
+	if err != nil {
+		problems = append(problems, err)
+	}
+	if len(problems) > 0 {
+		return nil, problems
+	}
+	return &CaptchaConfig{Provider: provider, Secret: secret, Timeout: timeout}, nil
 }
 
 // loadOAuth reads OAUTH_<PROVIDER>_CLIENT_ID and _CLIENT_SECRET for each provider; a provider is

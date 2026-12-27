@@ -33,7 +33,7 @@ Routes have no prefix: the gateway publishes the service under `/auth/v1` and re
 | `POST /recovery-codes` | `Authorization` header | 200 and `{"codes"}`, 10 new codes that replace the previous ones; see "Recovery codes" |
 | `GET /recovery-codes` | `Authorization` header | 200 and `{"remaining", "created_at"}` |
 | `POST /recovery-codes/verify` | `Authorization` header, `{"code"}` | 200 and an `aal2` session |
-| `GET /settings` | `anon` key | 200 and `{"providers", "signup_enabled", "email_enabled", "email_confirmation_required", "mfa_enabled", "anonymous_sign_in_enabled", "password_min_length"}` |
+| `GET /settings` | `anon` key | 200 and `{"providers", "signup_enabled", "email_enabled", "email_confirmation_required", "mfa_enabled", "anonymous_sign_in_enabled", "password_min_length", "captcha"}`; `captcha` is `null`, or `{"provider"}` when a CAPTCHA is required |
 | `GET /admin/users?page=1&per_page=50&email=&anonymous=&banned=&provider=&sort=created_at&order=desc` | `service_role` key | 200 and `{"users", "total"}` |
 | `POST /admin/users` | `service_role` key, `{"email", "password"}` | 201 and the user, without a session |
 | `GET /admin/users/{id}` | `service_role` key | 200 and the user, even if soft-deleted |
@@ -156,6 +156,29 @@ To keep their data when signing up, the user sends `PUT /user` with `email`: a c
 
 The gateway's rate limit slows mass creation. No anonymous account is purged automatically: `GET /admin/users?anonymous=true` lists them to do it.
 
+## CAPTCHA
+
+The gateway's rate limit slows one address down, not a botnet. With `CAPTCHA_PROVIDER`, the routes that a script could abuse also ask for proof that a CAPTCHA was solved: `POST /signup`, `POST /token?grant_type=password`, `POST /otp`, `POST /anonymous`, `POST /recover` and `POST /resend`. The other routes already need a secret: a refresh token, an authorization code, the link or code of an email, or the `service_role` key.
+
+A request with the `service_role` key needs no CAPTCHA on any route: it comes from Studio or from a server, which have no widget to show.
+
+Two providers are supported, [Cloudflare Turnstile](https://developers.cloudflare.com/turnstile/) and [hCaptcha](https://docs.hcaptcha.com/). It is off by default, since a CAPTCHA sends the browsers of the users to a third party. The application reads the provider in `GET /settings`, shows its widget with the site key, and sends the token the widget gives as `captcha_token`, in the JSON body:
+
+```bash
+curl "$PUBLIC_URL/auth/v1/signup" -H "apikey: $ANON_KEY" -H 'Content-Type: application/json' \
+  -d '{"email": "alice@example.com", "password": "correct horse battery staple", "captcha_token": "<token>"}'
+```
+
+The token is checked first, before the address, the password or any email, so a refusal reveals nothing about accounts:
+
+| Case | Answer |
+| --- | --- |
+| No `captcha_token` | 400 `invalid_request`, reason `captcha_missing` |
+| Token wrong, expired or already used | 400 `invalid_request`, reason `captcha_invalid` |
+| No verdict: provider unreachable, slower than `CAPTCHA_TIMEOUT`, in error, or `CAPTCHA_SECRET` refused | 503 `captcha_unavailable`; the cause is in the logs only |
+
+An outage of the provider therefore stops sign-ups and password sign-ins: letting requests through would let anyone who can cause an outage avoid the CAPTCHA. A token works once, so the application resets its widget after each request, even a failed one. Auth sends the provider the token and its secret key, not the user's IP address. It must be able to reach `challenges.cloudflare.com` or `api.hcaptcha.com` over TLS 1.3. Without a provider, `captcha_token` is ignored.
+
 ## Sessions of server-rendered applications
 
 The server of an application can sign users in without giving their browser any token. The browser holds one opaque credential in an `HttpOnly` cookie, and the gateway has it checked here on every request. The guide for applications is [Server rendering](https://baseveo.com/docs/guides/server-rendering/).
@@ -216,7 +239,7 @@ Error format: `{"error", "message"}`, plus optional fields that only appear when
 
 | `error` | `reason` |
 | --- | --- |
-| `invalid_request` | `invalid_json`, `unknown_field`, `invalid_field_type`, `body_too_large` (status 413, over 1 MiB), `unknown_link_type`, `invalid_field_combination`, `invalid_code_challenge`, `invalid_integer`, `empty_update`, `metadata_too_large`, `reserved_metadata_key`, `unknown_scope`, `invalid_duration`, `invalid_boolean`, `unknown_value`, `unknown_factor_type`, `friendly_name_too_long`, `missing_application_key` |
+| `invalid_request` | `invalid_json`, `unknown_field`, `invalid_field_type`, `body_too_large` (status 413, over 1 MiB), `unknown_link_type`, `invalid_field_combination`, `invalid_code_challenge`, `invalid_integer`, `empty_update`, `metadata_too_large`, `reserved_metadata_key`, `unknown_scope`, `invalid_duration`, `invalid_boolean`, `unknown_value`, `unknown_factor_type`, `friendly_name_too_long`, `missing_application_key`, `captcha_missing`, `captcha_invalid` (see "CAPTCHA") |
 | `mfa_verification_failed` | `unknown_challenge` (unknown challenge, or one from another factor or another session), `challenge_expired`, `challenge_used`, `too_many_attempts`, `invalid_code` (wrong code or one already accepted, TOTP or recovery code) |
 | `rate_limited` | `email_sent_recently`, `too_many_code_attempts` (see "Emails"), `too_many_factor_attempts` (see "Second factor"), `too_many_sign_in_attempts` (below); status 429, with `Retry-After` |
 | `invalid_grant` | `invalid_credentials` (unknown email or wrong password, without distinction), `unknown_refresh_token`, `refresh_token_expired`, `refresh_token_reused` (the session is then closed), `session_revoked` (also for a sign-in under way, see "Revocation"), `invalid_auth_code`, `code_verifier_mismatch`, `user_not_found` (account deleted between the OAuth code and its exchange) |
@@ -228,7 +251,7 @@ Error format: `{"error", "message"}`, plus optional fields that only appear when
 
 Password rules follow NIST SP 800-63B: length first, no composition rules. The minimum length is 15 characters by default, what NIST asks of a password that is the only factor; `PASSWORD_MIN_LENGTH` lowers it to 8 at least, NIST's minimum for a password used with a second factor, for applications that cannot impose 15 characters. The list of common passwords is embedded (`internal/password/common_passwords.txt.gz`, about 477,000 entries, decompressed on the first check): no password, nor any part of its hash, leaves the service. It comes from SecLists' "1 million" list (MIT license, see `common_passwords.LICENSE`), reduced to entries of 8 characters or more, in lowercase; the comparison ignores case.
 
-Other values of `error`, without `reason`: `invalid_email`, `email_taken`, `reauthentication_needed` (401), `reauthentication_not_valid`, `unsupported_grant_type`, `unsupported_provider`, `invalid_redirect`, `invalid_state`, `email_not_confirmed`, `email_disabled`, `email_queue_full` (503, with `Retry-After`, see "Email delivery"), `links_disabled`, `user_banned` (status 403), `mfa_disabled` (503), `insufficient_aal` (403), `anonymous_user`, `anonymous_sign_in_disabled` (403), `signup_disabled` (403, from `POST /signup` with `SIGNUP_ENABLED=false`), `factor_not_found` (404), `factor_name_taken` (409), `too_many_factors` (422), `no_verified_factor` (422), `method_not_allowed` (with the `Allow` header), `missing_identity`, `session_check_unavailable` (503), `forbidden`, `user_not_found` and `internal_error`.
+Other values of `error`, without `reason`: `invalid_email`, `email_taken`, `reauthentication_needed` (401), `reauthentication_not_valid`, `unsupported_grant_type`, `unsupported_provider`, `invalid_redirect`, `invalid_state`, `email_not_confirmed`, `email_disabled`, `email_queue_full` (503, with `Retry-After`, see "Email delivery"), `captcha_unavailable` (503, see "CAPTCHA"), `links_disabled`, `user_banned` (status 403), `mfa_disabled` (503), `insufficient_aal` (403), `anonymous_user`, `anonymous_sign_in_disabled` (403), `signup_disabled` (403, from `POST /signup` with `SIGNUP_ENABLED=false`), `factor_not_found` (404), `factor_name_taken` (409), `too_many_factors` (422), `no_verified_factor` (422), `method_not_allowed` (with the `Allow` header), `missing_identity`, `session_check_unavailable` (503), `forbidden`, `user_not_found` and `internal_error`.
 
 A reason is only precise if it reveals nothing about other accounts: a link, a refresh token or an authorization code are random secrets that only their holder can present, whereas an address and a six-digit code can be guessed. The one exception is `too_many_code_attempts`: it tells that someone has been guessing codes, but only to a caller who already knows the address and sends codes for it.
 
@@ -409,6 +432,9 @@ On first sign-in, an existing account with the same address receives the provide
 | `UNCONFIRMED_USER_RETENTION` | `0`: kept | How long an account that never confirmed its address nor signed in is kept, see "Cleanup"; at least `24h`, for example `168h` |
 | `SECURE_EMAIL_CHANGE_ENABLED` | `true` | Both the current and the new address confirm an email change; `false` lets the new address confirm it alone, with a notice to the current one. See "Profile" |
 | `PASSWORD_MIN_LENGTH` | `15` | Fewest characters a password may have, from 8 to 64. Below 15, NIST SP 800-63B expects a second factor; `GET /settings` returns the value so that sign-up forms can show it |
+| `CAPTCHA_PROVIDER` | empty: no CAPTCHA | `turnstile` or `hcaptcha`, see "CAPTCHA" |
+| `CAPTCHA_SECRET` | required with a provider | The provider's secret key, not the site key that the page shows |
+| `CAPTCHA_TIMEOUT` | `5s` | Longest wait for the provider's verdict |
 | `PORT` | `8001` | Listening port |
 
 ## Running

@@ -325,10 +325,16 @@ type Settings struct {
 	AnonymousSignInEnabled    bool
 	// PasswordMinLength lets a sign-up form tell the rule before the user submits.
 	PasswordMinLength int
+	// Captcha is nil when no CAPTCHA is required.
+	Captcha *CaptchaSettings
 }
 
 // Settings returns the public settings of the service.
 func (service *Service) Settings() Settings {
+	var captchaSettings *CaptchaSettings
+	if service.dependencies.Captcha != nil {
+		captchaSettings = &CaptchaSettings{Provider: service.dependencies.Captcha.Provider()}
+	}
 	return Settings{
 		Providers:                 append([]string{EmailProvider}, service.OAuthProviderNames()...),
 		SignUpEnabled:             !service.dependencies.SignUpDisabled,
@@ -337,6 +343,7 @@ func (service *Service) Settings() Settings {
 		MFAEnabled:                service.MFAEnabled(),
 		AnonymousSignInEnabled:    service.dependencies.AnonymousSignInEnabled,
 		PasswordMinLength:         service.passwordMinLength(),
+		Captcha:                   captchaSettings,
 	}
 }
 
