@@ -15,11 +15,6 @@ const (
 	serviceRole = "service_role"
 )
 
-const (
-	defaultUsersPerPage = 50
-	maximumUsersPerPage = 1000
-)
-
 type createUserRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
@@ -47,10 +42,10 @@ type generateLinkRequest struct {
 }
 
 type generatedLinkResponse struct {
-	ActionLink       string       `json:"action_link"`
-	EmailOTP         string       `json:"email_otp"`
-	VerificationType string       `json:"verification_type"`
-	User             userResponse `json:"user"`
+	ActionLink       string            `json:"action_link"`
+	EmailOTP         string            `json:"email_otp"`
+	VerificationType string            `json:"verification_type"`
+	User             adminUserResponse `json:"user"`
 }
 
 type inviteRequest struct {
@@ -62,11 +57,6 @@ type inviteRequest struct {
 
 // liftBan is the ban_duration that lifts a ban.
 const liftBan = "none"
-
-type usersResponse struct {
-	Users []userResponse `json:"users"`
-	Total int            `json:"total"`
-}
 
 // registerAdmin mounts the user administration routes, for the Studio and server code holding
 // the service_role key.
@@ -96,49 +86,6 @@ func requireServiceRole(next http.HandlerFunc) http.Handler {
 	})
 }
 
-func (handler *Handler) listUsers(writer http.ResponseWriter, request *http.Request) {
-	parameters := request.URL.Query()
-	page, validPage := positiveParameter(parameters.Get("page"), 1)
-	if !validPage {
-		httperror.Write(writer, http.StatusBadRequest, httperror.Response{
-			Error: "invalid_request", Reason: "invalid_integer", Message: "page must be a positive integer", Parameter: "page",
-		})
-		return
-	}
-	perPage, validPerPage := positiveParameter(parameters.Get("per_page"), defaultUsersPerPage)
-	if !validPerPage || perPage > maximumUsersPerPage {
-		httperror.Write(writer, http.StatusBadRequest, httperror.Response{
-			Error: "invalid_request", Reason: "invalid_integer",
-			Message: "per_page must be an integer from 1 to " + strconv.Itoa(maximumUsersPerPage), Parameter: "per_page",
-		})
-		return
-	}
-
-	query := UserQuery{EmailContains: parameters.Get("email"), Limit: perPage, Offset: (page - 1) * perPage}
-	if value := parameters.Get("anonymous"); value != "" {
-		anonymous, err := strconv.ParseBool(value)
-		if err != nil {
-			httperror.Write(writer, http.StatusBadRequest, httperror.Response{
-				Error: "invalid_request", Reason: "invalid_boolean", Message: "anonymous must be true or false",
-				Parameter: "anonymous", Expected: []string{"true", "false"},
-			})
-			return
-		}
-		query.Anonymous = &anonymous
-	}
-
-	found, err := handler.service.ListUsers(request.Context(), query)
-	if err != nil {
-		writeInternalError(writer, request, err)
-		return
-	}
-	response := usersResponse{Users: make([]userResponse, len(found.Users)), Total: found.Total}
-	for index, user := range found.Users {
-		response.Users[index] = newUserResponse(user)
-	}
-	writeJSON(writer, http.StatusOK, response)
-}
-
 func (handler *Handler) createUser(writer http.ResponseWriter, request *http.Request) {
 	var body createUserRequest
 	if !bodyDecoder.Decode(writer, request, &body) {
@@ -151,7 +98,7 @@ func (handler *Handler) createUser(writer http.ResponseWriter, request *http.Req
 	case err != nil:
 		writeInternalError(writer, request, err)
 	default:
-		writeJSON(writer, http.StatusCreated, newUserResponse(user))
+		writeJSON(writer, http.StatusCreated, newAdminUserResponse(user))
 	}
 }
 
@@ -163,7 +110,7 @@ func (handler *Handler) getUser(writer http.ResponseWriter, request *http.Reques
 	case err != nil:
 		writeInternalError(writer, request, err)
 	default:
-		writeJSON(writer, http.StatusOK, newUserResponse(user))
+		writeJSON(writer, http.StatusOK, newAdminUserResponse(user))
 	}
 }
 
@@ -200,7 +147,7 @@ func (handler *Handler) updateUserAsAdmin(writer http.ResponseWriter, request *h
 	case err != nil:
 		writeInternalError(writer, request, err)
 	default:
-		writeJSON(writer, http.StatusOK, newUserResponse(user))
+		writeJSON(writer, http.StatusOK, newAdminUserResponse(user))
 	}
 }
 
@@ -250,7 +197,7 @@ func (handler *Handler) generateLink(writer http.ResponseWriter, request *http.R
 		writeInternalError(writer, request, err)
 	default:
 		writeJSON(writer, http.StatusOK, generatedLinkResponse{
-			ActionLink: link.Link, EmailOTP: link.Code, VerificationType: link.Type, User: newUserResponse(link.User),
+			ActionLink: link.Link, EmailOTP: link.Code, VerificationType: link.Type, User: newAdminUserResponse(link.User),
 		})
 	}
 }
@@ -268,7 +215,7 @@ func (handler *Handler) invite(writer http.ResponseWriter, request *http.Request
 	case err != nil:
 		writeInternalError(writer, request, err)
 	default:
-		writeJSON(writer, http.StatusCreated, newUserResponse(user))
+		writeJSON(writer, http.StatusCreated, newAdminUserResponse(user))
 	}
 }
 

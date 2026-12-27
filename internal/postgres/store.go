@@ -30,8 +30,8 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
 
-// userColumns are the columns scanUser reads, in its order. The factors come along as a JSON
-// array, so that every query that reads a user reads them too; the queries name the table
+// userColumns are the columns scanUser reads, in its order. The factors and the
+// identities come along as JSON arrays, so that every query that reads a user reads them too; the queries name the table
 // users, without an alias.
 const userColumns = `id::text, email, password_hash, created_at, updated_at, email_confirmed_at,
 	last_sign_in_at, banned_until, deleted_at, new_email, user_metadata, app_metadata, is_anonymous,
@@ -43,6 +43,13 @@ const userColumns = `id::text, email, password_hash, created_at, updated_at, ema
 		) ORDER BY factor.created_at, factor.id)
 		FROM auth.mfa_factors AS factor
 		WHERE factor.user_id = users.id
+	), '[]'),
+	coalesce((
+		SELECT jsonb_agg(jsonb_build_object(
+			'provider', identity.provider, 'created_at', identity.created_at, 'last_sign_in_at', identity.last_sign_in_at
+		) ORDER BY identity.created_at, identity.id)
+		FROM auth.identities AS identity
+		WHERE identity.user_id = users.id
 	), '[]')`
 
 // factorJSON is a factor as userColumns reads it.
@@ -55,18 +62,25 @@ type factorJSON struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
+// identityJSON is an identity as userColumns reads it.
+type identityJSON struct {
+	Provider     string    `json:"provider"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastSignInAt time.Time `json:"last_sign_in_at"`
+}
+
 // scanUser reads a row of userColumns.
 func scanUser(row pgx.Row, extra ...any) (account.StoredUser, error) {
 	var (
 		user                                                   account.StoredUser
 		email, passwordHash, newEmail, emailChangeConfirmedBy  *string
 		emailConfirmedAt, lastSignInAt, bannedUntil, deletedAt *time.Time
-		userMetadata, appMetadata, factors                     []byte
+		userMetadata, appMetadata, factors, identities         []byte
 	)
 	destinations := append([]any{
 		&user.ID, &email, &passwordHash, &user.CreatedAt, &user.UpdatedAt, &emailConfirmedAt,
 		&lastSignInAt, &bannedUntil, &deletedAt, &newEmail, &userMetadata, &appMetadata, &user.IsAnonymous,
-		&emailChangeConfirmedBy, &user.SessionEpoch, &factors,
+		&emailChangeConfirmedBy, &user.SessionEpoch, &factors, &identities,
 	}, extra...)
 	if err := row.Scan(destinations...); err != nil {
 		return account.StoredUser{}, err
@@ -91,6 +105,13 @@ func scanUser(row pgx.Row, extra ...any) (account.StoredUser, error) {
 	}
 	for _, factor := range readFactors {
 		user.Factors = append(user.Factors, account.Factor(factor))
+	}
+	var readIdentities []identityJSON
+	if err := json.Unmarshal(identities, &readIdentities); err != nil {
+		return account.StoredUser{}, fmt.Errorf("read identities: %w", err)
+	}
+	for _, identity := range readIdentities {
+		user.Identities = append(user.Identities, account.Identity(identity))
 	}
 	return user, nil
 }
@@ -269,18 +290,62 @@ func (store *Store) DeleteOneTimeTokens(ctx context.Context, userID string, purp
 	return nil
 }
 
-// ListUsers returns a page of users, newest first, with the number of users matched. Softly
-// deleted users are left out.
+// userOrders are the ORDER BY of each sort, descending then ascending. Each pair is one index of
+// 0018_user_listing_indexes.sql, read forwards or backwards. users.id, since id alone is the text
+// that userColumns selects, which no index holds.
+var userOrders = map[account.UserSort][2]string{
+	account.SortByCreatedAt:    {"created_at DESC, users.id", "created_at, users.id DESC"},
+	account.SortByLastSignInAt: {"last_sign_in_at DESC NULLS LAST, users.id", "last_sign_in_at NULLS FIRST, users.id DESC"},
+	account.SortByEmail:        {"email DESC, users.id DESC", "email, users.id"},
+}
+
+// listedUsers is the FROM and WHERE of a list of users, for the parameters listParameters gives.
+// strpos rather than LIKE: the search text is plain, so % and _ must not act as wildcards.
+const listedUsers = `
+	FROM auth.users
+	WHERE deleted_at IS NULL
+		AND ($1 = '' OR strpos(email, $1) > 0)
+		AND ($2::boolean IS NULL OR is_anonymous = $2)
+		AND ($3::boolean IS NULL OR coalesce(banned_until > $4, false) = $3)
+		AND CASE $5
+			WHEN '' THEN true
+			WHEN '` + account.EmailProvider + `' THEN (password_hash IS NOT NULL OR email_confirmed_at IS NOT NULL)
+				AND NOT EXISTS (SELECT FROM auth.identities WHERE identities.user_id = users.id)
+			ELSE EXISTS (SELECT FROM auth.identities WHERE identities.user_id = users.id AND identities.provider = $5)
+		END`
+
+func listParameters(query account.UserQuery) []any {
+	return []any{query.EmailContains, query.Anonymous, query.Banned, query.Now, query.Provider}
+}
+
+// listUsersQuery is the statement of a page of users, with the number of users that match on each
+// row. Counting apart lets the page itself follow the index of its order.
+func listUsersQuery(query account.UserQuery) (string, error) {
+	sort := query.Sort
+	if sort == "" {
+		sort = account.SortByCreatedAt
+	}
+	orders, known := userOrders[sort]
+	if !known {
+		return "", fmt.Errorf("unknown sort %q", sort)
+	}
+	order := orders[0]
+	if query.Ascending {
+		order = orders[1]
+	}
+	return `SELECT ` + userColumns + `, (SELECT count(*)` + listedUsers + `)` + listedUsers + `
+	ORDER BY ` + order + `
+	LIMIT $6 OFFSET $7`, nil
+}
+
+// ListUsers returns a page of users with the number of users matched. Softly deleted users are
+// left out.
 func (store *Store) ListUsers(ctx context.Context, query account.UserQuery) (account.UsersPage, error) {
-	// strpos rather than LIKE: the search text is plain, so % and _ must not act as wildcards.
-	rows, err := store.pool.Query(ctx, `
-		SELECT `+userColumns+`, count(*) OVER ()
-		FROM auth.users
-		WHERE deleted_at IS NULL AND ($1 = '' OR strpos(email, $1) > 0) AND ($4::boolean IS NULL OR is_anonymous = $4)
-		ORDER BY created_at DESC, id
-		LIMIT $2 OFFSET $3`,
-		query.EmailContains, query.Limit, query.Offset, query.Anonymous,
-	)
+	statement, err := listUsersQuery(query)
+	if err != nil {
+		return account.UsersPage{}, fmt.Errorf("select users: %w", err)
+	}
+	rows, err := store.pool.Query(ctx, statement, append(listParameters(query), query.Limit, query.Offset)...)
 	if err != nil {
 		return account.UsersPage{}, fmt.Errorf("select users: %w", err)
 	}
@@ -297,12 +362,8 @@ func (store *Store) ListUsers(ctx context.Context, query account.UserQuery) (acc
 		return account.UsersPage{}, fmt.Errorf("select users: %w", err)
 	}
 	if len(page.Users) == 0 && query.Offset > 0 {
-		// Past the last page the window count is missing: count on its own.
-		err := store.pool.QueryRow(ctx, `
-			SELECT count(*) FROM auth.users
-			WHERE deleted_at IS NULL AND ($1 = '' OR strpos(email, $1) > 0) AND ($2::boolean IS NULL OR is_anonymous = $2)`,
-			query.EmailContains, query.Anonymous,
-		).Scan(&page.Total)
+		// Past the last page no row carries the count: count on its own.
+		err := store.pool.QueryRow(ctx, `SELECT count(*)`+listedUsers, listParameters(query)...).Scan(&page.Total)
 		if err != nil {
 			return account.UsersPage{}, fmt.Errorf("count users: %w", err)
 		}

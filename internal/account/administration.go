@@ -12,10 +12,11 @@ import (
 // <id>@deleted.invalid, which frees the real address and stays unique.
 const deletedEmailDomain = "deleted.invalid"
 
-// ListUsers returns a page of users, newest first, without the softly deleted. The email filter
+// ListUsers returns a page of users, without the softly deleted. The email filter
 // ignores case.
 func (service *Service) ListUsers(ctx context.Context, query UserQuery) (UsersPage, error) {
 	query.EmailContains = strings.ToLower(strings.TrimSpace(query.EmailContains))
+	query.Now = service.dependencies.Now()
 	page, err := service.dependencies.Store.ListUsers(ctx, query)
 	if err != nil {
 		return UsersPage{}, fmt.Errorf("list users: %w", err)

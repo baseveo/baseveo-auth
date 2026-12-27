@@ -1,6 +1,7 @@
 package account_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -342,7 +343,7 @@ func (store *memoryStore) DeleteIdentities(_ context.Context, userID string) err
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
 	for key, identity := range store.oauth.identities {
-		if identity == userID {
+		if identity.userID == userID {
 			delete(store.oauth.identities, key)
 		}
 	}
@@ -378,30 +379,64 @@ func (store *memoryStore) FindUserByID(_ context.Context, id string) (account.Us
 	if !found {
 		return account.User{}, account.ErrUserNotFound
 	}
-	return user.User, nil
+	return store.withIdentities(user.User), nil
 }
 
 func (store *memoryStore) ListUsers(_ context.Context, query account.UserQuery) (account.UsersPage, error) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
 	var matched []account.User
-	for _, user := range store.users {
-		anonymousMatches := query.Anonymous == nil || *query.Anonymous == user.IsAnonymous
-		if user.DeletedAt.IsZero() && strings.Contains(user.Email, query.EmailContains) && anonymousMatches {
-			matched = append(matched, user.User)
+	for _, stored := range store.users {
+		user := store.withIdentities(stored.User)
+		if user.DeletedAt.IsZero() && strings.Contains(user.Email, query.EmailContains) &&
+			(query.Anonymous == nil || *query.Anonymous == user.IsAnonymous) &&
+			(query.Banned == nil || *query.Banned == user.BannedUntil.After(query.Now)) &&
+			usesProvider(user, stored.PasswordHash, query.Provider) {
+			matched = append(matched, user)
 		}
 	}
 	slices.SortFunc(matched, func(first, second account.User) int {
-		if order := second.CreatedAt.Compare(first.CreatedAt); order != 0 {
-			return order
+		order := compareUsers(query.Sort, first, second)
+		if query.Ascending {
+			return -order
 		}
-		return strings.Compare(first.ID, second.ID)
+		return order
 	})
 	page := account.UsersPage{Users: []account.User{}, Total: len(matched)}
 	if query.Offset < len(matched) {
 		page.Users = append(page.Users, matched[query.Offset:min(query.Offset+query.Limit, len(matched))]...)
 	}
 	return page, nil
+}
+
+func usesProvider(user account.User, passwordHash, provider string) bool {
+	switch provider {
+	case "":
+		return true
+	case account.EmailProvider:
+		return len(user.Identities) == 0 && (passwordHash != "" || !user.EmailConfirmedAt.IsZero())
+	default:
+		return slices.ContainsFunc(user.Identities, func(identity account.Identity) bool { return identity.Provider == provider })
+	}
+}
+
+// compareUsers gives the descending order of the Postgres store.
+func compareUsers(sort account.UserSort, first, second account.User) int {
+	switch sort {
+	case account.SortByLastSignInAt:
+		return cmp.Or(second.LastSignInAt.Compare(first.LastSignInAt), strings.Compare(first.ID, second.ID))
+	case account.SortByEmail:
+		if (first.Email == "") != (second.Email == "") {
+			// Without an address: after every address when ascending, so before them here.
+			if first.Email == "" {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(strings.Compare(second.Email, first.Email), strings.Compare(second.ID, first.ID))
+	default:
+		return cmp.Or(second.CreatedAt.Compare(first.CreatedAt), strings.Compare(first.ID, second.ID))
+	}
 }
 
 func (store *memoryStore) DeleteUser(_ context.Context, id string) error {
