@@ -34,13 +34,13 @@ var (
 
 func TestJSONLinesHoldOneEventEachInUTC(t *testing.T) {
 	//nolint:testifylint // The lines, not one JSON document.
-	assert.Equal(t, `{"id":7,"occurred_at":"2026-12-27T09:00:00.0000005Z","event":"sign_in","outcome":"refused","reason":"invalid_credentials","actor":"client","user_id":"2faa5cf8-b243-404c-a421-50e325e446a0","request_id":"-2+3"}
-{"id":8,"occurred_at":"2026-12-27T09:00:00.0000005Z","event":"sign_out","outcome":"success","actor":"user"}
+	assert.Equal(t, `{"id":7,"occurred_at":"2026-12-27T09:00:00.0000005Z","event":"sign_in","outcome":"refused","reason":"invalid_credentials","actor_type":"client","user_id":"2faa5cf8-b243-404c-a421-50e325e446a0","request_id":"-2+3"}
+{"id":8,"occurred_at":"2026-12-27T09:00:00.0000005Z","event":"sign_out","outcome":"success","actor_type":"user"}
 `, export(t, "jsonl", refusal, success))
 }
 
 func TestCSVNeutralizesFormulas(t *testing.T) {
-	assert.Equal(t, `id,occurred_at,event,outcome,reason,actor,user_id,request_id
+	assert.Equal(t, `id,occurred_at,event,outcome,reason,actor_type,user_id,request_id
 7,2026-12-27T09:00:00.0000005Z,sign_in,refused,invalid_credentials,client,2faa5cf8-b243-404c-a421-50e325e446a0,'-2+3
 8,2026-12-27T09:00:00.0000005Z,sign_out,success,,user,,
 `, export(t, "csv", refusal, success))
