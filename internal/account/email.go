@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/emailtemplate"
 	"github.com/baseveo/baseveo-auth/internal/mail"
 	"github.com/baseveo/baseveo-auth/internal/mailqueue"
@@ -67,10 +68,20 @@ func PurposeForLinkType(linkType string) (Purpose, bool) {
 	return purpose, found
 }
 
+// verificationEvent is what the link or code of an email does: change the address, or sign in.
+func verificationEvent(purpose Purpose) audit.Name {
+	if purpose == PurposeEmailChange {
+		return audit.EmailChanged
+	}
+	return audit.SignIn
+}
+
 // Verify uses the token of a link sent by email and signs its user in.
-func (service *Service) Verify(ctx context.Context, purpose Purpose, token string) (SignedIn, error) {
+func (service *Service) Verify(ctx context.Context, purpose Purpose, token string) (signedIn SignedIn, err error) {
+	var used UsedOneTimeToken
+	defer func() { service.recordRefusal(ctx, verificationEvent(purpose), audit.Client, used.UserID, err) }()
 	now := service.dependencies.Now()
-	used, err := service.dependencies.Store.UseOneTimeToken(ctx, hashToken(token), purpose, now)
+	used, err = service.dependencies.Store.UseOneTimeToken(ctx, hashToken(token), purpose, now)
 	if errors.Is(err, ErrInvalidLink) {
 		// The store says why: unknown, used or expired.
 		return SignedIn{}, err
@@ -84,12 +95,14 @@ func (service *Service) Verify(ctx context.Context, purpose Purpose, token strin
 // VerifyCode uses the six-digit code of an email sent to this address and signs its user in.
 // An unknown address gives the same error as a wrong code. For an email change, email is the
 // account's current address, which the application knows, while the code went to the new one.
-func (service *Service) VerifyCode(ctx context.Context, purpose Purpose, email, code string) (SignedIn, error) {
+func (service *Service) VerifyCode(ctx context.Context, purpose Purpose, email, code string) (signedIn SignedIn, err error) {
+	var storedUser StoredUser
+	defer func() { service.recordRefusal(ctx, verificationEvent(purpose), audit.Client, storedUser.ID, err) }()
 	normalizedEmail, err := normalizeEmail(email)
 	if err != nil || len(code) != codeDigits {
 		return SignedIn{}, ErrWrongCode
 	}
-	storedUser, err := service.dependencies.Store.FindUserByEmail(ctx, normalizedEmail)
+	storedUser, err = service.dependencies.Store.FindUserByEmail(ctx, normalizedEmail)
 	if errors.Is(err, ErrUserNotFound) {
 		return SignedIn{}, ErrWrongCode
 	}
@@ -119,29 +132,37 @@ func (service *Service) VerifyCode(ctx context.Context, purpose Purpose, email, 
 func (service *Service) completeVerification(ctx context.Context, used UsedOneTimeToken, purpose Purpose, method string, now time.Time) (SignedIn, error) {
 	if purpose == PurposeEmailChange {
 		otherAddressMustConfirm, converted := false, false
-		user, err := service.dependencies.Store.UpdateUser(ctx, used.UserID, func(stored *StoredUser) error {
-			otherAddressMustConfirm, converted = false, stored.IsAnonymous
-			newEmail := used.Email
-			if service.secureEmailChange(stored.User) {
-				confirmedBy, err := emailChangeConfirmer(*stored, used.Email)
-				if err != nil {
-					return err
+		var user User
+		err := service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+			changed, err := service.dependencies.Store.UpdateUser(ctx, used.UserID, func(stored *StoredUser) error {
+				otherAddressMustConfirm, converted = false, stored.IsAnonymous
+				newEmail := used.Email
+				if service.secureEmailChange(stored.User) {
+					confirmedBy, err := emailChangeConfirmer(*stored, used.Email)
+					if err != nil {
+						return err
+					}
+					if stored.EmailChangeConfirmedBy == "" || stored.EmailChangeConfirmedBy == confirmedBy {
+						stored.EmailChangeConfirmedBy = confirmedBy
+						otherAddressMustConfirm = true
+						return nil
+					}
+					newEmail = stored.NewEmail
 				}
-				if stored.EmailChangeConfirmedBy == "" || stored.EmailChangeConfirmedBy == confirmedBy {
-					stored.EmailChangeConfirmedBy = confirmedBy
-					otherAddressMustConfirm = true
-					return nil
+				stored.Email, stored.NewEmail, stored.EmailChangeConfirmedBy = newEmail, "", ""
+				if stored.EmailConfirmedAt.IsZero() {
+					stored.EmailConfirmedAt = now
 				}
-				newEmail = stored.NewEmail
+				// An anonymous user who confirms an address becomes a regular one.
+				stored.IsAnonymous = false
+				return nil
+			}, now)
+			user = changed
+			if otherAddressMustConfirm {
+				return nil, err
 			}
-			stored.Email, stored.NewEmail, stored.EmailChangeConfirmedBy = newEmail, "", ""
-			if stored.EmailConfirmedAt.IsZero() {
-				stored.EmailConfirmedAt = now
-			}
-			// An anonymous user who confirms an address becomes a regular one.
-			stored.IsAnonymous = false
-			return nil
-		}, now)
+			return []audit.Event{service.event(ctx, audit.EmailChanged, audit.User, used.UserID)}, err
+		})
 		switch {
 		case errors.Is(err, ErrEmailTaken):
 			return SignedIn{}, ErrEmailTaken
@@ -170,7 +191,11 @@ func (service *Service) completeVerification(ctx context.Context, used UsedOneTi
 	}
 	// A recovery or invitation link is a fresh proof of the address: its session may set the
 	// password without another one.
-	return service.openSessionWithProof(ctx, user, EmailProvider, method, purpose == PurposePasswordRecovery || purpose == PurposeInvite)
+	var alongside []audit.Event
+	if purpose == PurposePasswordRecovery {
+		alongside = append(alongside, service.event(ctx, audit.RecoveryUsed, audit.User, user.ID))
+	}
+	return service.openSessionWithProof(ctx, user, EmailProvider, method, purpose == PurposePasswordRecovery || purpose == PurposeInvite, alongside...)
 }
 
 // claimAddress records that the owner of the mailbox proved access to it.
@@ -184,18 +209,25 @@ func (service *Service) claimAddress(ctx context.Context, user User, lockOutEarl
 	if !user.EmailConfirmedAt.IsZero() {
 		return user, nil
 	}
-	claimed, err := service.dependencies.Store.UpdateUser(ctx, user.ID, func(stored *StoredUser) error {
-		if !stored.EmailConfirmedAt.IsZero() {
-			// Another link or code came first.
+	var claimed User
+	err := service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		var events []audit.Event
+		var err error
+		claimed, err = service.dependencies.Store.UpdateUser(ctx, user.ID, func(stored *StoredUser) error {
+			if !stored.EmailConfirmedAt.IsZero() {
+				// Another link or code came first.
+				return nil
+			}
+			stored.EmailConfirmedAt = now
+			events = append(events, service.event(ctx, audit.EmailConfirmed, audit.User, user.ID))
+			if lockOutEarlierAccess {
+				stored.PasswordHash = ""
+				stored.EndSessions = true
+			}
 			return nil
-		}
-		stored.EmailConfirmedAt = now
-		if lockOutEarlierAccess {
-			stored.PasswordHash = ""
-			stored.EndSessions = true
-		}
-		return nil
-	}, now)
+		}, now)
+		return events, err
+	})
 	if err != nil {
 		return User{}, fmt.Errorf("confirm email: %w", err)
 	}
@@ -248,7 +280,7 @@ func (service *Service) RequestMagicLink(ctx context.Context, email string, crea
 func (service *Service) createPasswordlessUser(ctx context.Context, newUser NewUser) (User, error) {
 	newUser.PasswordHash = ""
 	newUser.CreatedAt = service.dependencies.Now()
-	user, err := service.dependencies.Store.CreateUser(ctx, newUser)
+	user, err := service.createUser(ctx, service.event(ctx, audit.SignUp, audit.Client, ""), newUser)
 	if errors.Is(err, ErrEmailTaken) {
 		storedUser, findErr := service.dependencies.Store.FindUserByEmail(ctx, newUser.Email)
 		if findErr != nil {
@@ -308,6 +340,9 @@ func (service *Service) RequestPasswordRecovery(ctx context.Context, email, redi
 	if err != nil {
 		return fmt.Errorf("find user: %w", err)
 	}
+	if err := service.dependencies.Store.RecordEvent(ctx, service.event(ctx, audit.RecoveryRequested, audit.Client, storedUser.ID)); err != nil {
+		return err
+	}
 	return service.sendLink(ctx, storedUser.User, PurposePasswordRecovery, page)
 }
 
@@ -343,14 +378,19 @@ func (service *Service) changePassword(ctx context.Context, caller Caller, newPa
 			return nil, err
 		}
 	}
-	expiresAt, err := service.dependencies.Store.ChangePassword(ctx, change)
-	if err != nil {
-		return nil, fmt.Errorf("change password: %w", err)
-	}
-	if cancelEmailChange && current.NewEmail != "" {
-		if err := service.cancelEmailChange(ctx, caller.UserID, now); err != nil {
-			return nil, err
+	var expiresAt time.Time
+	err = service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		var err error
+		if expiresAt, err = service.dependencies.Store.ChangePassword(ctx, change); err != nil {
+			return nil, fmt.Errorf("change password: %w", err)
 		}
+		if cancelEmailChange && current.NewEmail != "" {
+			err = service.cancelEmailChange(ctx, caller.UserID, now)
+		}
+		return []audit.Event{service.event(ctx, audit.PasswordChanged, audit.User, caller.UserID)}, err
+	})
+	if err != nil {
+		return nil, err
 	}
 	if caller.CredentialID == "" {
 		return nil, nil

@@ -369,7 +369,8 @@ type Store interface {
 	// nothing and is returned as it is. issue must not call the store.
 	//
 	// UseRefreshToken returns ErrRefreshTokenNotFound for an unknown hash. For a token already
-	// used, it ends the session and returns ErrRefreshTokenReused, without calling issue.
+	// used, it ends the session, records an audit.SessionRevoked event if it was still open, and
+	// returns ErrRefreshTokenReused, without calling issue. ctx carries the ID of the request.
 	UseRefreshToken(ctx context.Context, hash []byte, successor NewRefreshToken, issue func(UsedRefreshToken) error) error
 	// RevokeSession ends the session; revoking an already revoked session is not an error.
 	RevokeSession(ctx context.Context, sessionID string, revokedAt time.Time) error
@@ -424,4 +425,5 @@ type Store interface {
 	ReservePasswordAttempt(ctx context.Context, email string, at time.Time, limit FailureLimit) error
 	// ClearPasswordFailures deletes the failed password sign-ins of the normalized address.
 	ClearPasswordFailures(ctx context.Context, email string) error
+	AuditStore
 }

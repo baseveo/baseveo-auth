@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/cleanup"
 )
 
@@ -97,6 +98,12 @@ func (store *Store) Clean(ctx context.Context, policy cleanup.Policy) (cleanup.R
 			return result, fmt.Errorf("delete ended %s: %w", statement.name, err)
 		}
 	}
+	if !policy.AuditedBefore.IsZero() {
+		var err error
+		if result.AuditEvents, err = store.purgeEvents(ctx, policy.AuditedBefore); err != nil {
+			return result, fmt.Errorf("purge the audit log: %w", err)
+		}
+	}
 	if !policy.UnconfirmedCreatedBefore.IsZero() {
 		var err error
 		result.UnconfirmedUsers, result.KeptUnconfirmedUsers, err = store.deleteUnconfirmedUsers(ctx, policy)
@@ -184,11 +191,17 @@ func (store *Store) deleteUnconfirmedUsers(ctx context.Context, policy cleanup.P
 }
 
 // deleteUsersStillUnconfirmed deletes those of ids that unconfirmedUser still selects: a user
-// who confirmed their address or signed in since the SELECT stays.
+// who confirmed their address or signed in since the SELECT stays. The same statement records them
+// in the audit log.
 func (store *Store) deleteUsersStillUnconfirmed(ctx context.Context, ids []string, policy cleanup.Policy) (int64, error) {
 	tag, err := store.pool.Exec(ctx, `
-		DELETE FROM auth.users
-		WHERE id = ANY($3::uuid[]) AND `+unconfirmedUser,
+		WITH deleted AS (
+			DELETE FROM auth.users
+			WHERE id = ANY($3::uuid[]) AND `+unconfirmedUser+`
+			RETURNING id
+		)
+		INSERT INTO auth.audit_events (occurred_at, event, outcome, actor_type, user_id)
+		SELECT $2, '`+string(audit.UserDeleted)+`', '`+audit.Success+`', '`+string(audit.System)+`', id FROM deleted`,
 		policy.UnconfirmedCreatedBefore, policy.Now, ids,
 	)
 	if err != nil {

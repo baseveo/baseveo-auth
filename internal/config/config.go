@@ -68,6 +68,8 @@ type Config struct {
 	// UnconfirmedUserRetention is how long an account that never confirmed its address nor
 	// signed in is kept; zero keeps such accounts.
 	UnconfirmedUserRetention time.Duration
+	// AuditRetention is how long the audit log keeps an event; zero keeps them all.
+	AuditRetention time.Duration
 	// Captcha is nil when CAPTCHA_PROVIDER is not set: no route asks for a CAPTCHA.
 	Captcha *CaptchaConfig
 }
@@ -85,6 +87,14 @@ type CaptchaConfig struct {
 // 0: the lifetime of the longest-lived email link. By default such accounts are kept: deleting
 // accounts is the operator's choice.
 const minimumUnconfirmedUserRetention = 24 * time.Hour
+
+const (
+	// defaultAuditRetention leaves six months to notice and trace an intrusion, without keeping
+	// data about people for longer than that needs.
+	defaultAuditRetention = 180 * 24 * time.Hour
+	// minimumAuditRetention is what auth.purge_audit_events enforces too.
+	minimumAuditRetention = 30 * 24 * time.Hour
+)
 
 const (
 	defaultEmailQueueLimit  = 10_000
@@ -254,6 +264,11 @@ func LoadFrom(lookup func(string) (string, bool), readFile func(string) ([]byte,
 		problems = append(problems, err)
 	}
 
+	auditRetention, err := retention(lookup, "AUDIT_RETENTION", defaultAuditRetention, minimumAuditRetention)
+	if err != nil {
+		problems = append(problems, err)
+	}
+
 	captchaSettings, captchaProblems := loadCaptcha(lookup)
 	problems = append(problems, captchaProblems...)
 
@@ -282,6 +297,7 @@ func LoadFrom(lookup func(string) (string, bool), readFile func(string) ([]byte,
 		PasswordMinLength:        passwordMinLength,
 		SecureEmailChangeEnabled: secureEmailChangeEnabled,
 		UnconfirmedUserRetention: unconfirmedUserRetention,
+		AuditRetention:           auditRetention,
 		Captcha:                  captchaSettings,
 	}, nil
 }
@@ -615,7 +631,7 @@ func retention(lookup func(string) (string, bool), name string, fallback, minimu
 	}
 	duration, err := time.ParseDuration(value)
 	if err != nil || (duration != 0 && duration < minimum) {
-		return 0, fmt.Errorf("%s must be 0, to keep the accounts, or a duration of at least %s", name, minimum)
+		return 0, fmt.Errorf("%s must be 0, to delete none, or a duration of at least %s", name, minimum)
 	}
 	return duration, nil
 }

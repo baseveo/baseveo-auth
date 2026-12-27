@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-go/httperror"
 )
 
@@ -61,19 +62,22 @@ const liftBan = "none"
 // registerAdmin mounts the user administration routes, for the Studio and server code holding
 // the service_role key.
 func (handler *Handler) registerAdmin(router *http.ServeMux) {
-	router.Handle("GET /admin/users", requireServiceRole(handler.listUsers))
-	router.Handle("POST /admin/users", requireServiceRole(handler.createUser))
-	router.Handle("GET /admin/users/{id}", requireServiceRole(handler.getUser))
-	router.Handle("PUT /admin/users/{id}", requireServiceRole(handler.updateUserAsAdmin))
-	router.Handle("DELETE /admin/users/{id}", requireServiceRole(handler.deleteUser))
-	router.Handle("DELETE /admin/users/{id}/factors/{factor_id}", requireServiceRole(handler.deleteFactorAsAdmin))
-	router.Handle("POST /admin/generate_link", requireServiceRole(handler.generateLink))
-	router.Handle("POST /invite", requireServiceRole(handler.invite))
+	router.Handle("GET /admin/users", handler.requireServiceRole(handler.listUsers))
+	router.Handle("POST /admin/users", handler.requireServiceRole(handler.createUser))
+	router.Handle("GET /admin/users/{id}", handler.requireServiceRole(handler.getUser))
+	router.Handle("PUT /admin/users/{id}", handler.requireServiceRole(handler.updateUserAsAdmin))
+	router.Handle("DELETE /admin/users/{id}", handler.requireServiceRole(handler.deleteUser))
+	router.Handle("DELETE /admin/users/{id}/factors/{factor_id}", handler.requireServiceRole(handler.deleteFactorAsAdmin))
+	router.Handle("POST /admin/generate_link", handler.requireServiceRole(handler.generateLink))
+	router.Handle("POST /invite", handler.requireServiceRole(handler.invite))
 }
+
+// errNotServiceRole refuses an administration route to any other role.
+var errNotServiceRole = &ReasonError{Reason: "forbidden", Message: "user administration needs the service_role key"}
 
 // requireServiceRole lets only service_role callers through. The gateway gives the role of
 // the API key, or authenticated for a user token, so a signed-in user is refused too.
-func requireServiceRole(next http.HandlerFunc) http.Handler {
+func (handler *Handler) requireServiceRole(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.Header.Get(RoleHeader) {
 		case "":
@@ -81,7 +85,8 @@ func requireServiceRole(next http.HandlerFunc) http.Handler {
 		case serviceRole:
 			next(writer, request)
 		default:
-			writeError(writer, http.StatusForbidden, "forbidden", "user administration needs the service_role key")
+			handler.service.recordRefusal(request.Context(), audit.AdminAccess, audit.Client, "", errNotServiceRole)
+			writeError(writer, http.StatusForbidden, "forbidden", errNotServiceRole.Message)
 		}
 	})
 }

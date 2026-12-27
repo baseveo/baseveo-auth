@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/baseveo/baseveo-auth/internal/accesstoken"
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/emailtemplate"
 	"github.com/baseveo/baseveo-auth/internal/mailqueue"
 )
@@ -155,7 +156,8 @@ type SignUpResult struct {
 //
 // data becomes the user's user_metadata. redirectTo, when not empty, is the page the
 // confirmation link opens instead of SITE_URL (see emailRedirect).
-func (service *Service) SignUp(ctx context.Context, email, password string, data Metadata, redirectTo string) (SignUpResult, error) {
+func (service *Service) SignUp(ctx context.Context, email, password string, data Metadata, redirectTo string) (result SignUpResult, err error) {
+	defer func() { service.recordRefusal(ctx, audit.SignUp, audit.Client, "", err) }()
 	if service.dependencies.SignUpDisabled {
 		return SignUpResult{}, ErrSignUpDisabled
 	}
@@ -176,8 +178,10 @@ func (service *Service) SignUp(ctx context.Context, email, password string, data
 	default:
 		return SignUpResult{}, admission
 	}
-	user, err := service.registerUser(ctx, email, password, time.Time{}, data)
+	user, err := service.registerUser(ctx, email, password, time.Time{}, data, service.event(ctx, audit.SignUp, audit.Client, ""))
 	if errors.Is(err, ErrEmailTaken) && service.dependencies.EmailConfirmationRequired {
+		// The answer hides it, the audit log does not.
+		service.recordRefusal(ctx, audit.SignUp, audit.Client, "", ErrEmailTaken)
 		return SignUpResult{}, service.resendToExistingUser(ctx, email, page)
 	}
 	if err != nil {
@@ -202,11 +206,13 @@ func (service *Service) SignUp(ctx context.Context, email, password string, data
 
 // CreateUser registers a user without signing them in, for administrators. The address counts
 // as confirmed: the administrator vouches for it, and no email is sent.
-func (service *Service) CreateUser(ctx context.Context, email, password string) (User, error) {
-	return service.registerUser(ctx, email, password, service.dependencies.Now(), nil)
+func (service *Service) CreateUser(ctx context.Context, email, password string) (user User, err error) {
+	defer func() { service.recordRefusal(ctx, audit.UserCreated, audit.ServiceRole, "", err) }()
+	return service.registerUser(ctx, email, password, service.dependencies.Now(), nil, service.event(ctx, audit.UserCreated, audit.ServiceRole, ""))
 }
 
-func (service *Service) registerUser(ctx context.Context, email, password string, emailConfirmedAt time.Time, data Metadata) (User, error) {
+// registerUser creates a user with a password and records event for them.
+func (service *Service) registerUser(ctx context.Context, email, password string, emailConfirmedAt time.Time, data Metadata, event audit.Event) (User, error) {
 	normalizedEmail, err := normalizeEmail(email)
 	if err != nil {
 		return User{}, err
@@ -220,7 +226,7 @@ func (service *Service) registerUser(ctx context.Context, email, password string
 		return User{}, fmt.Errorf("hash password: %w", err)
 	}
 
-	user, err := service.dependencies.Store.CreateUser(ctx, NewUser{
+	user, err := service.createUser(ctx, event, NewUser{
 		Email:            normalizedEmail,
 		PasswordHash:     passwordHash,
 		CreatedAt:        service.dependencies.Now(),
@@ -234,8 +240,25 @@ func (service *Service) registerUser(ctx context.Context, email, password string
 	return user, nil
 }
 
+// createUser creates a user and records event for them.
+func (service *Service) createUser(ctx context.Context, event audit.Event, newUser NewUser) (User, error) {
+	var user User
+	err := service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		var err error
+		user, err = service.dependencies.Store.CreateUser(ctx, newUser)
+		event.UserID = user.ID
+		return []audit.Event{event}, err
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return user, nil
+}
+
 // SignInWithPassword signs a user in. Unknown emails and wrong passwords both give ErrInvalidCredentials.
-func (service *Service) SignInWithPassword(ctx context.Context, email, password string) (SignedIn, error) {
+func (service *Service) SignInWithPassword(ctx context.Context, email, password string) (signedIn SignedIn, err error) {
+	var storedUser StoredUser
+	defer func() { service.recordRefusal(ctx, audit.SignIn, audit.Client, storedUser.ID, err) }()
 	normalizedEmail, err := normalizeEmail(email)
 	if err != nil || len(password) > maximumPasswordBytes {
 		return SignedIn{}, ErrInvalidCredentials
@@ -251,7 +274,7 @@ func (service *Service) SignInWithPassword(ctx context.Context, email, password 
 		return SignedIn{}, fmt.Errorf("reserve password attempt: %w", err)
 	}
 
-	storedUser, err := service.dependencies.Store.FindUserByEmail(ctx, normalizedEmail)
+	storedUser, err = service.dependencies.Store.FindUserByEmail(ctx, normalizedEmail)
 	if err != nil && !errors.Is(err, ErrUserNotFound) {
 		return SignedIn{}, fmt.Errorf("find user: %w", err)
 	}
@@ -363,15 +386,18 @@ var SignOutScopes = []string{string(SignOutLocal), string(SignOutGlobal), string
 // already issued stay valid until they expire.
 func (service *Service) SignOut(ctx context.Context, userID, sessionID string, scope SignOutScope) error {
 	now := service.dependencies.Now()
-	var err error
-	switch scope {
-	case SignOutGlobal:
-		err = service.dependencies.Store.RevokeAllSessions(ctx, userID, now)
-	case SignOutOthers:
-		err = service.dependencies.Store.RevokeOtherSessions(ctx, userID, sessionID, now)
-	default:
-		err = service.dependencies.Store.RevokeSession(ctx, sessionID, now)
-	}
+	err := service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		var err error
+		switch scope {
+		case SignOutGlobal:
+			err = service.dependencies.Store.RevokeAllSessions(ctx, userID, now)
+		case SignOutOthers:
+			err = service.dependencies.Store.RevokeOtherSessions(ctx, userID, sessionID, now)
+		default:
+			err = service.dependencies.Store.RevokeSession(ctx, sessionID, now)
+		}
+		return []audit.Event{service.event(ctx, audit.SignOut, audit.User, userID)}, err
+	})
 	if err != nil {
 		return fmt.Errorf("revoke sessions: %w", err)
 	}
@@ -405,8 +431,9 @@ func (service *Service) openSession(ctx context.Context, user User, provider, me
 }
 
 // openSessionWithProof is openSession; with reauthenticated, the new session also holds a fresh
-// proof, which lets it change the password or the address once within reauthenticationWindow.
-func (service *Service) openSessionWithProof(ctx context.Context, user User, provider, method string, reauthenticated bool) (SignedIn, error) {
+// proof, which lets it change the password or the address once within reauthenticationWindow. The
+// sign-in is recorded with the session, after the events alongside.
+func (service *Service) openSessionWithProof(ctx context.Context, user User, provider, method string, reauthenticated bool, alongside ...audit.Event) (SignedIn, error) {
 	now := service.dependencies.Now()
 	if !user.DeletedAt.IsZero() {
 		return SignedIn{}, ErrUserNotFound
@@ -414,16 +441,29 @@ func (service *Service) openSessionWithProof(ctx context.Context, user User, pro
 	if user.bannedAt(now) {
 		return SignedIn{}, ErrUserBanned
 	}
-	signedInUser, err := service.dependencies.Store.RecordSignIn(ctx, user.ID, provider, now)
-	if err != nil {
-		return SignedIn{}, fmt.Errorf("record sign-in: %w", err)
-	}
 	newSession := NewSession{UserID: user.ID, SessionEpoch: user.SessionEpoch, CreatedAt: now, Method: method}
 	if reauthenticated {
 		newSession.ReauthenticatedAt = now
 	}
+	var signedIn SignedIn
+	err := service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		signedInUser, err := service.dependencies.Store.RecordSignIn(ctx, user.ID, provider, now)
+		if err != nil {
+			return nil, fmt.Errorf("record sign-in: %w", err)
+		}
+		signedIn, err = service.startSession(ctx, signedInUser, newSession)
+		return append(alongside, service.event(ctx, audit.SignIn, audit.User, user.ID)), err
+	})
+	if err != nil {
+		return SignedIn{}, err
+	}
+	return signedIn, nil
+}
+
+// startSession opens newSession and gives its tokens, or its credential for an application.
+func (service *Service) startSession(ctx context.Context, user User, newSession NewSession) (SignedIn, error) {
 	if service.application != "" {
-		return service.startApplicationSession(ctx, signedInUser, newSession)
+		return service.startApplicationSession(ctx, user, newSession)
 	}
 	session, err := service.dependencies.Store.StartSession(ctx, newSession)
 	if errors.Is(err, ErrSessionRevoked) {
@@ -432,7 +472,7 @@ func (service *Service) openSessionWithProof(ctx context.Context, user User, pro
 	if err != nil {
 		return SignedIn{}, fmt.Errorf("start session: %w", err)
 	}
-	return service.issueTokens(ctx, signedInUser, session, now)
+	return service.issueTokens(ctx, user, session, newSession.CreatedAt)
 }
 
 func (service *Service) issueTokens(ctx context.Context, user User, session Session, now time.Time) (SignedIn, error) {

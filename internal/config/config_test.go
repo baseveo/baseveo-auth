@@ -68,6 +68,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 		SignUpEnabled:            true,
 		PasswordMinLength:        15,
 		SecureEmailChangeEnabled: true,
+		AuditRetention:           180 * 24 * time.Hour,
 	}, settings)
 }
 
@@ -725,6 +726,24 @@ func TestTheEmailQueueHasDefaultLimitsAndAKeyThatFollowsTheSigningKey(t *testing
 	assert.Equal(t, 50, again.Email.QueueLimit)
 	assert.Equal(t, 2, again.Email.Concurrency)
 	assert.Equal(t, settings.Email.QueueKey.ID(), again.Email.QueueKey.ID())
+}
+
+func TestLoadReadsTheAuditRetention(t *testing.T) {
+	load := func(value string) (config.Config, error) {
+		return config.Load(environment(map[string]string{
+			"DATABASE_URL": "postgres://localhost/baseveo", "JWT_SIGNING_KEY": validSigningKey, "GATEWAY_SECRET": validGatewaySecret,
+			"AUDIT_RETENTION": value,
+		}))
+	}
+	for value, expected := range map[string]time.Duration{"": 180 * 24 * time.Hour, "720h": 30 * 24 * time.Hour, "0": 0} {
+		settings, err := load(value)
+		require.NoError(t, err, value)
+		assert.Equal(t, expected, settings.AuditRetention, value)
+	}
+	for _, value := range []string{"719h", "-1h", "180 days"} {
+		_, err := load(value)
+		require.ErrorContains(t, err, "AUDIT_RETENTION must be 0", value)
+	}
 }
 
 // captchaEnvironment is a valid environment with the values of a CAPTCHA.

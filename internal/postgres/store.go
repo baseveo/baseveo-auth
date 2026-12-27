@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/baseveo/baseveo-auth/internal/account"
+	"github.com/baseveo/baseveo-auth/internal/audit"
+	"github.com/baseveo/baseveo-go/requestid"
 )
 
 const (
@@ -22,12 +24,12 @@ const (
 
 // Store implements account.Store on Postgres.
 type Store struct {
-	pool *pgxpool.Pool
+	pool database
 }
 
 // NewStore returns a store using pool. Run Migrate first.
 func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+	return &Store{pool: database{pool: pool}}
 }
 
 // userColumns are the columns scanUser reads, in its order. The factors and the
@@ -557,7 +559,16 @@ func (store *Store) UseRefreshToken(ctx context.Context, hash []byte, successor 
 		}
 		if reused {
 			// No error here, which would undo the revocation.
-			return revokeSession(ctx, transaction, used.Session.ID, successor.CreatedAt)
+			if used.SessionRevoked {
+				return nil
+			}
+			if err := revokeSession(ctx, transaction, used.Session.ID, successor.CreatedAt); err != nil {
+				return err
+			}
+			return recordEvent(ctx, transaction, audit.Event{
+				OccurredAt: successor.CreatedAt, Name: audit.SessionRevoked, Outcome: audit.Success, Actor: audit.System,
+				UserID: userID, RequestID: requestid.FromContext(ctx),
+			})
 		}
 
 		user, err := scanUser(transaction.QueryRow(ctx, `SELECT `+userColumns+` FROM auth.users WHERE id = $1::uuid`, userID))

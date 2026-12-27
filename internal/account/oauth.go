@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/baseveo/baseveo-auth/internal/audit"
 	"github.com/baseveo/baseveo-auth/internal/oauth"
 )
 
@@ -134,7 +135,8 @@ type OAuthCallback struct {
 // FinishOAuth handles the provider's redirect and returns the application URL that carries the
 // authorization code. A state that is unknown, used or expired gives ErrInvalidOAuthState; any
 // later failure gives an *OAuthError, so that the browser can still go back to the application.
-func (service *Service) FinishOAuth(ctx context.Context, callback OAuthCallback) (string, error) {
+func (service *Service) FinishOAuth(ctx context.Context, callback OAuthCallback) (applicationURL string, err error) {
+	defer func() { service.recordRefusal(ctx, audit.SignIn, audit.Client, "", err) }()
 	now := service.dependencies.Now()
 	flow, err := service.dependencies.Store.TakeOAuthFlow(ctx, hashToken(callback.State), now)
 	if errors.Is(err, ErrInvalidOAuthState) {
@@ -195,8 +197,10 @@ func (service *Service) FinishOAuth(ctx context.Context, callback OAuthCallback)
 
 // ExchangeAuthCode trades an authorization code and the PKCE verifier it was requested with for
 // a session. A wrong verifier spends the code, as a guess must not be retried.
-func (service *Service) ExchangeAuthCode(ctx context.Context, authCode, codeVerifier string) (SignedIn, error) {
-	used, err := service.dependencies.Store.UseAuthCode(ctx, hashToken(authCode), service.dependencies.Now())
+func (service *Service) ExchangeAuthCode(ctx context.Context, authCode, codeVerifier string) (signedIn SignedIn, err error) {
+	var used UsedAuthCode
+	defer func() { service.recordRefusal(ctx, audit.SignIn, audit.Client, used.UserID, err) }()
+	used, err = service.dependencies.Store.UseAuthCode(ctx, hashToken(authCode), service.dependencies.Now())
 	if errors.Is(err, ErrInvalidAuthCode) {
 		return SignedIn{}, ErrUnknownAuthCode
 	}
@@ -252,8 +256,11 @@ func (service *Service) userForIdentity(ctx context.Context, providerName string
 		return User{}, err
 	}
 
-	err = service.dependencies.Store.LinkIdentity(ctx, NewIdentity{
-		UserID: user.ID, Provider: providerName, ProviderUserID: profile.ID, Email: normalizedEmail, SignedInAt: now,
+	err = service.audited(ctx, func(ctx context.Context) ([]audit.Event, error) {
+		err := service.dependencies.Store.LinkIdentity(ctx, NewIdentity{
+			UserID: user.ID, Provider: providerName, ProviderUserID: profile.ID, Email: normalizedEmail, SignedInAt: now,
+		})
+		return []audit.Event{service.event(ctx, audit.IdentityLinked, audit.User, user.ID)}, err
 	})
 	if err != nil {
 		return User{}, fmt.Errorf("link identity: %w", err)
