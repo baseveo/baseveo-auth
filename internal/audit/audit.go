@@ -98,7 +98,7 @@ func NewWriter(format string, output io.Writer) (Writer, error) {
 		return jsonWriter{encoder: json.NewEncoder(output)}, nil
 	case "csv":
 		writer := csv.NewWriter(output)
-		header := []string{"id", "occurred_at", "event", "outcome", "reason", "actor", "user_id", "request_id"}
+		header := []string{"id", "occurred_at", "event", "outcome", "reason", "actor_type", "user_id", "request_id"}
 		if err := writer.Write(header); err != nil {
 			return nil, fmt.Errorf("write CSV header: %w", err)
 		}
@@ -117,7 +117,7 @@ func (writer jsonWriter) Write(event Event) error {
 		Name       Name   `json:"event"`
 		Outcome    string `json:"outcome"`
 		Reason     string `json:"reason,omitempty"`
-		Actor      Actor  `json:"actor"`
+		Actor      Actor  `json:"actor_type"`
 		UserID     string `json:"user_id,omitempty"`
 		RequestID  string `json:"request_id,omitempty"`
 	}{event.ID, timestamp(event), event.Name, event.Outcome, event.Reason, event.Actor, event.UserID, event.RequestID})

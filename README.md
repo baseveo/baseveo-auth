@@ -240,7 +240,7 @@ It never holds a password, a token, a code, an email address, metadata or any ot
 
 **Failures.** A change and its event are one transaction: if the event cannot be written, the change is undone and the request answers 500. A refusal stands even if its event cannot be written; the service's own logs then say so.
 
-**Reading and exporting.** No route gives the log, not even to `service_role`, whose key too many programs hold. Whoever may run a command in the service's container exports it, as [JSON Lines](https://jsonlines.org/) or CSV; in CSV, a value that a spreadsheet would run as a formula starts with `'`:
+**Reading and exporting.** No route gives the log, not even to `service_role`, whose key too many programs hold. Whoever may run a command in the service's container exports it under the names above, as [JSON Lines](https://jsonlines.org/) or CSV; in CSV, a value that a spreadsheet would run as a formula starts with `'`:
 
 ```bash
 auth audit export > audit.jsonl
