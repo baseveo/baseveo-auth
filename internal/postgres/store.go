@@ -460,7 +460,7 @@ func (store *Store) ElevateSession(ctx context.Context, sessionID string, method
 		UPDATE auth.sessions
 		SET aal = 'aal2', authentication_methods = authentication_methods || jsonb_build_array($2::jsonb),
 			reauthenticated_at = $3
-		WHERE id = $1::uuid AND revoked_at IS NULL
+		WHERE id = $1::uuid AND revoked_at IS NULL AND application IS NULL
 		RETURNING aal, authentication_methods`,
 		sessionID, encoded, method.Timestamp,
 	).Scan(&session.AAL, &methods)
@@ -531,7 +531,7 @@ func (store *Store) UseRefreshToken(ctx context.Context, hash []byte, successor 
 				session.revoked_at IS NOT NULL
 			FROM auth.sessions AS session
 			JOIN auth.refresh_tokens AS token ON token.session_id = session.id
-			WHERE token.token_hash = $1
+			WHERE token.token_hash = $1 AND session.application IS NULL
 			FOR NO KEY UPDATE OF session`,
 			hash,
 		).Scan(&used.Session.ID, &used.Session.AAL, &methods, &userID, &used.SessionRevoked)

@@ -66,6 +66,9 @@ type Claims struct {
 	// CredentialID names the credential of a server-rendered application's request. It is not a
 	// secret. Access tokens have none; realtime tokens do.
 	CredentialID string `json:"credential_id,omitempty"`
+	// Delegated marks the token of an edge function called from the session of an application. Its
+	// holder acts as the user everywhere, but may not change the account nor the session.
+	Delegated bool `json:"delegated,omitempty"`
 	// UserMetadata is written by the user, AppMetadata by service_role only.
 	UserMetadata map[string]json.RawMessage `json:"user_metadata"`
 	AppMetadata  map[string]json.RawMessage `json:"app_metadata"`
@@ -133,10 +136,11 @@ func (issuer *Issuer) IssueForRealtime(claims Claims, expiresAt time.Time) (Toke
 	return issuer.issueUntil(claims, expiresAt)
 }
 
-// IssueForFunction signs claims, those of a checked session, as an access token. It names no
-// credential: it is not the session, and nothing takes it for one.
+// IssueForFunction signs claims, those of a checked session, as a delegated access token. It
+// names no credential: it is not the session, and nothing takes it for one.
 func (issuer *Issuer) IssueForFunction(claims Claims, expiresAt time.Time) (Token, error) {
 	claims.CredentialID = ""
+	claims.Delegated = true
 	return issuer.issueUntil(claims, expiresAt)
 }
 

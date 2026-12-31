@@ -308,6 +308,38 @@ func TestAFunctionActsAsTheUserForFiveMinutesWithoutTheSession(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, client.send(http.MethodGet, "/user", "", token).Code)
 }
 
+func TestAFunctionCannotChangeTheAccountNorTheSession(t *testing.T) {
+	tests := []struct{ name, method, target, body string }{
+		{"enrol a factor", http.MethodPost, "/factors", `{"factor_type":"totp"}`},
+		{"open a challenge", http.MethodPost, "/factors/{id}/challenge", ""},
+		{"verify a factor", http.MethodPost, "/factors/{id}/verify", `{"challenge_id":"{challenge}","code":"{code}"}`},
+		{"delete a factor", http.MethodDelete, "/factors/{id}", ""},
+		{"draw recovery codes", http.MethodPost, "/recovery-codes", ""},
+		{"use a recovery code", http.MethodPost, "/recovery-codes/verify", `{"code":"AAAAA-AAAAA"}`},
+		{"change the password", http.MethodPut, "/user", `{"password":"` + newPassword + `",` + currentPasswordJSON + `}`},
+		{"change the metadata", http.MethodPut, "/user", `{"data":{"theme":"dark"}}`},
+		{"ask for a code", http.MethodPost, "/reauthenticate", ""},
+		{"sign out", http.MethodPost, "/logout", ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := newApplicationClient(t, emailOff)
+			credential := client.signUpAlice()
+			enrolment := client.enrolFactor(credential)
+			client.clock.Advance(time.Minute)
+			challenge := decode[challengeBody](t, client.request(http.MethodPost, "/factors/"+enrolment.ID+"/challenge", "", credential))
+			// Everything in the request is right, so that only the token can be the reason.
+			fill := strings.NewReplacer("{id}", enrolment.ID, "{challenge}", challenge.ID, "{code}", client.codeAt(enrolment, 0))
+
+			recorder := client.send(test.method, fill.Replace(test.target), fill.Replace(test.body), client.functionToken(credential))
+
+			require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
+			assert.Equal(t, "delegated_token", decode[detailedError](t, recorder).Reason)
+			client.requireOpen(credential, account.AAL1)
+		})
+	}
+}
+
 func TestASessionCheckGivesNoTokenUnlessAsked(t *testing.T) {
 	client := newApplicationClient(t, emailOff)
 

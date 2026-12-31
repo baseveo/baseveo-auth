@@ -92,6 +92,20 @@ func TestAnElevatedCredentialReplacesTheOldOneAtItsFirstUse(t *testing.T) {
 	require.ErrorIs(t, store.ActivateCredential(t.Context(), findCredential(t, store, "lost").ID, now), account.ErrCredentialReplaced)
 }
 
+func TestAnApplicationSessionTakesNoRefreshToken(t *testing.T) {
+	store := newStore(t)
+	user, _ := createUserWithSession(t, store)
+	credential := startApplicationSession(t, store, user.ID, "first")
+
+	_, elevationErr := store.ElevateSession(t.Context(), credential.Session.ID,
+		account.AuthenticationMethod{Method: account.MethodTOTP, Timestamp: now})
+	_, refreshErr := useRefreshToken(t, store, saveRefreshToken(t, store, credential.Session.ID, "left by an older version"))
+
+	require.ErrorIs(t, elevationErr, account.ErrSessionNotFound)
+	require.ErrorIs(t, refreshErr, account.ErrRefreshTokenNotFound)
+	assert.Equal(t, account.AAL1, findCredential(t, store, "first").Session.AAL)
+}
+
 func TestTheFreshProofBelongsToItsCredential(t *testing.T) {
 	store := newStore(t)
 	user, _ := createUserWithSession(t, store)

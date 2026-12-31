@@ -685,6 +685,8 @@ func (handler *Handler) settings(writer http.ResponseWriter, _ *http.Request) {
 	writeJSON(writer, http.StatusOK, settingsResponse(handler.service.Settings()))
 }
 
+// authenticate returns the claims of the signed-in caller, or answers the refusal. The delegated
+// token of an edge function only reads the account: it must never become a session of its own.
 func (handler *Handler) authenticate(writer http.ResponseWriter, request *http.Request) (accesstoken.Claims, bool) {
 	if request.Header.Get(applicationHeader) != "" {
 		return authenticateApplication(writer, request)
@@ -702,6 +704,12 @@ func (handler *Handler) authenticate(writer http.ResponseWriter, request *http.R
 		return accesstoken.Claims{}, false
 	case err != nil:
 		writeUnauthorized(writer, request, "invalid_token")
+		return accesstoken.Claims{}, false
+	case claims.Delegated && request.Method != http.MethodGet && request.Method != http.MethodHead:
+		httperror.Write(writer, http.StatusForbidden, httperror.Response{
+			Error: "forbidden", Reason: "delegated_token",
+			Message: "the token of an edge function cannot change the account or the session: do it from the application",
+		})
 		return accesstoken.Claims{}, false
 	}
 	return claims, true
