@@ -499,7 +499,7 @@ func (store *memoryStore) ElevateSession(_ context.Context, sessionID string, me
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
 	session, found := store.sessions[sessionID]
-	if !found || session.revoked {
+	if !found || session.revoked || session.application != "" {
 		return account.Session{}, account.ErrSessionNotFound
 	}
 	session.aal = account.AAL2
@@ -537,6 +537,9 @@ func (store *memoryStore) UseRefreshToken(ctx context.Context, hash []byte, succ
 		return account.ErrRefreshTokenNotFound
 	}
 	session := store.sessions[token.sessionID]
+	if session.application != "" {
+		return account.ErrRefreshTokenNotFound
+	}
 	if token.used {
 		if !session.revoked {
 			store.events = append(store.events, audit.Event{

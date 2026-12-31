@@ -334,7 +334,7 @@ type Store interface {
 	StartSession(ctx context.Context, session NewSession) (Session, error)
 	// ElevateSession raises the session to aal2, adds method to its methods and records it as
 	// the session's latest fresh proof. It returns ErrSessionNotFound for an unknown or revoked
-	// session.
+	// session, and for that of an application, which ElevateCredential raises.
 	ElevateSession(ctx context.Context, sessionID string, method AuthenticationMethod) (Session, error)
 	// UseReauthentication atomically clears the fresh proof of the user's open session when it
 	// was made at notBefore or later, so that a proof covers one change. Otherwise it gives
@@ -368,7 +368,8 @@ type Store interface {
 	// session is locked against another exchange and against a sign-out; an error from it writes
 	// nothing and is returned as it is. issue must not call the store.
 	//
-	// UseRefreshToken returns ErrRefreshTokenNotFound for an unknown hash. For a token already
+	// UseRefreshToken returns ErrRefreshTokenNotFound for an unknown hash, and for a token of an
+	// application's session, which has none to use. For a token already
 	// used, it ends the session, records an audit.SessionRevoked event if it was still open, and
 	// returns ErrRefreshTokenReused, without calling issue. ctx carries the ID of the request.
 	UseRefreshToken(ctx context.Context, hash []byte, successor NewRefreshToken, issue func(UsedRefreshToken) error) error
