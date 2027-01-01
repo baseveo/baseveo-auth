@@ -201,8 +201,8 @@ func (service *Service) completeVerification(ctx context.Context, used UsedOneTi
 // claimAddress records that the owner of the mailbox proved access to it.
 //
 // An unconfirmed account may have been created by someone else with this address and a password
-// they know. With lockOutEarlierAccess, its password is removed and its sessions are ended first,
-// so that only the mailbox owner keeps access.
+// they know. With lockOutEarlierAccess, its password is removed, its sessions are ended and its
+// pending address change is cancelled first, so that only the mailbox owner keeps access.
 //
 // It returns the user as they are afterwards, for the sign-in that follows.
 func (service *Service) claimAddress(ctx context.Context, user User, lockOutEarlierAccess bool, now time.Time) (User, error) {
@@ -223,9 +223,15 @@ func (service *Service) claimAddress(ctx context.Context, user User, lockOutEarl
 			if lockOutEarlierAccess {
 				stored.PasswordHash = ""
 				stored.EndSessions = true
+				stored.NewEmail, stored.EmailChangeConfirmedBy = "", ""
 			}
 			return nil
 		}, now)
+		if err == nil && lockOutEarlierAccess && len(events) > 0 {
+			if err := service.dependencies.Store.DeleteOneTimeTokens(ctx, user.ID, PurposeEmailChange); err != nil {
+				return nil, fmt.Errorf("delete email change links: %w", err)
+			}
+		}
 		return events, err
 	})
 	if err != nil {

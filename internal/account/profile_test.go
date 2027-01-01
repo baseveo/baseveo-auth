@@ -229,3 +229,27 @@ func TestSettingsListTheWaysToSignIn(t *testing.T) {
 
 	assert.Equal(t, account.Settings{Providers: []string{"email", "github"}, SignUpEnabled: true, EmailEnabled: true, EmailConfirmationRequired: true, PasswordMinLength: 15}, settings)
 }
+
+// Someone may have created the account with an address that is not theirs, then asked to move it to
+// their own: the change must not survive the owner of the mailbox taking the account back.
+func TestTheMailboxOwnerWhoClaimsAnAccountCancelsItsPendingEmailChange(t *testing.T) {
+	fixture := newFixtureWithSingleConfirmation(t)
+	_, claims := signedInAlice(t, fixture)
+	_, err := fixture.service.UpdateUser(t.Context(), account.NewCaller(claims), account.UserUpdate{Email: pointerTo(newAliceEmail), CurrentPassword: alicePassword})
+	require.NoError(t, err)
+	_, changeToken := linkToken(t, fixture.mailer.messages()[1])
+	fixture.clock.Advance(2 * time.Minute)
+	require.NoError(t, fixture.service.RequestMagicLink(t.Context(), aliceEmail, false, nil, ""))
+	sent := fixture.mailer.messages()
+	_, token := linkToken(t, sent[len(sent)-1])
+	claimed, err := fixture.service.Verify(t.Context(), account.PurposeMagicLink, token)
+	require.NoError(t, err)
+
+	_, err = fixture.service.Verify(t.Context(), account.PurposeEmailChange, changeToken)
+
+	require.ErrorIs(t, err, account.ErrInvalidLink)
+	assert.Empty(t, claimed.User.NewEmail)
+	current, err := fixture.service.CurrentUser(t.Context(), claims.Subject)
+	require.NoError(t, err)
+	assert.Equal(t, aliceEmail, current.Email)
+}

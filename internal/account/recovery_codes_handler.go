@@ -1,7 +1,9 @@
 package account
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -21,15 +23,36 @@ type verifyRecoveryCodeRequest struct {
 	Code string `json:"code"`
 }
 
+// emptyBody reports whether request has no body, and leaves one that exists to read.
+func emptyBody(request *http.Request) bool {
+	body := bufio.NewReader(request.Body)
+	_, err := body.Peek(1)
+	request.Body = struct {
+		io.Reader
+		io.Closer
+	}{body, request.Body}
+	return errors.Is(err, io.EOF)
+}
+
 func (handler *Handler) generateRecoveryCodes(writer http.ResponseWriter, request *http.Request) {
 	claims, authenticated := handler.authenticate(writer, request)
 	if !authenticated {
 		return
 	}
 
-	codes, err := handler.service.GenerateRecoveryCodes(request.Context(), NewCaller(claims))
+	// The body is optional: the session may hold the proof.
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		Nonce           string `json:"nonce"`
+	}
+	if !emptyBody(request) && !bodyDecoder.Decode(writer, request, &body) {
+		return
+	}
+
+	codes, err := handler.service.GenerateRecoveryCodes(request.Context(), NewCaller(claims), FreshProof(body))
 	switch {
 	case writeFactorError(writer, request, err):
+	case writeFreshProofError(writer, err, body.CurrentPassword):
 	case errors.Is(err, ErrNoVerifiedFactor):
 		writeError(writer, http.StatusUnprocessableEntity, "no_verified_factor", ErrNoVerifiedFactor.Error())
 	case err != nil:

@@ -337,6 +337,37 @@ func (handler *Handler) currentUser(writer http.ResponseWriter, request *http.Re
 	}
 }
 
+// writeFreshProofError answers the refusals of a fresh proof, which came as currentPassword when
+// it is not empty. It reports false when err is none of them.
+func writeFreshProofError(writer http.ResponseWriter, err error, currentPassword string) bool {
+	switch {
+	case errors.Is(err, ErrRecentSignInNeeded):
+		writeError(writer, http.StatusUnauthorized, "reauthentication_needed", "sign in again first, less than 5 minutes before this change")
+	case errors.Is(err, ErrReauthenticationNeeded):
+		httperror.Write(writer, http.StatusUnauthorized, httperror.Response{
+			Error: "reauthentication_needed", Message: ErrReauthenticationNeeded.Error(), Expected: []string{"current_password", "nonce"},
+		})
+	case errors.Is(err, ErrReauthenticationNotValid):
+		parameter := "nonce"
+		if currentPassword != "" {
+			parameter = "current_password"
+		}
+		httperror.Write(writer, http.StatusBadRequest, httperror.Response{
+			Error: "reauthentication_not_valid", Message: ErrReauthenticationNotValid.Error(), Parameter: parameter,
+		})
+	case errors.Is(err, ErrTooManyCodeAttempts):
+		writeTooManyCodeAttempts(writer, err)
+	case errors.Is(err, ErrTooManySignInAttempts):
+		writeRetryAfter(writer, err)
+		httperror.Write(writer, http.StatusTooManyRequests, httperror.Response{
+			Error: "rate_limited", Reason: "too_many_sign_in_attempts", Message: ErrTooManySignInAttempts.Error(),
+		})
+	default:
+		return false
+	}
+	return true
+}
+
 func (handler *Handler) updateUser(writer http.ResponseWriter, request *http.Request) {
 	claims, authenticated := handler.authenticate(writer, request)
 	if !authenticated {
@@ -359,25 +390,7 @@ func (handler *Handler) updateUser(writer http.ResponseWriter, request *http.Req
 	case writeCredentialsError(writer, err):
 	case errors.Is(err, ErrInsufficientAAL):
 		writeInsufficientAAL(writer)
-	case errors.Is(err, ErrReauthenticationNeeded):
-		httperror.Write(writer, http.StatusUnauthorized, httperror.Response{
-			Error: "reauthentication_needed", Message: ErrReauthenticationNeeded.Error(), Expected: []string{"current_password", "nonce"},
-		})
-	case errors.Is(err, ErrReauthenticationNotValid):
-		parameter := "nonce"
-		if body.CurrentPassword != "" {
-			parameter = "current_password"
-		}
-		httperror.Write(writer, http.StatusBadRequest, httperror.Response{
-			Error: "reauthentication_not_valid", Message: ErrReauthenticationNotValid.Error(), Parameter: parameter,
-		})
-	case errors.Is(err, ErrTooManyCodeAttempts):
-		writeTooManyCodeAttempts(writer, err)
-	case errors.Is(err, ErrTooManySignInAttempts):
-		writeRetryAfter(writer, err)
-		httperror.Write(writer, http.StatusTooManyRequests, httperror.Response{
-			Error: "rate_limited", Reason: "too_many_sign_in_attempts", Message: ErrTooManySignInAttempts.Error(),
-		})
+	case writeFreshProofError(writer, err, body.CurrentPassword):
 	case errors.Is(err, ErrAnonymousUser):
 		httperror.Write(writer, http.StatusUnprocessableEntity, httperror.Response{
 			Error: "anonymous_user", Message: "give an email address and confirm it before choosing a password", Parameter: "password",

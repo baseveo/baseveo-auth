@@ -24,7 +24,7 @@ type recoveryCodesStatusBody struct {
 
 func (client mfaClient) generateRecoveryCodes(accessToken string) []string {
 	client.t.Helper()
-	recorder := client.send(http.MethodPost, "/recovery-codes", "", accessToken)
+	recorder := client.send(http.MethodPost, "/recovery-codes", `{`+currentPasswordJSON+`}`, accessToken)
 	require.Equal(client.t, http.StatusOK, recorder.Code, recorder.Body.String())
 	return decode[recoveryCodesBody](client.t, recorder).Codes
 }

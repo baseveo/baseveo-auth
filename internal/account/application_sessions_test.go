@@ -129,7 +129,7 @@ func requireInvalidSession(t *testing.T, recorder *httptest.ResponseRecorder, re
 // enrolFactor adds a factor from the session and returns what its codes need.
 func (client applicationClient) enrolFactor(credential string) enrolmentBody {
 	client.t.Helper()
-	recorder := client.request(http.MethodPost, "/factors", `{"factor_type":"totp"}`, credential)
+	recorder := client.request(http.MethodPost, "/factors", `{"factor_type":"totp",`+currentPasswordJSON+`}`, credential)
 	require.Equal(client.t, http.StatusOK, recorder.Code, recorder.Body.String())
 	return decode[enrolmentBody](client.t, recorder)
 }
