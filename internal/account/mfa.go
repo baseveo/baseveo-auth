@@ -186,11 +186,18 @@ type Caller struct {
 	AAL string
 	// CredentialID is set in the session of an application: the credential of the request.
 	CredentialID string
+	// SignedInAt is when the sign-in that opened the session happened. Renewing the session keeps
+	// it. It is the zero time for a token issued before second factors existed.
+	SignedInAt time.Time
 }
 
 // NewCaller describes the signed-in user of a request from their access token's claims.
 func NewCaller(claims accesstoken.Claims) Caller {
-	return Caller{UserID: claims.Subject, SessionID: claims.SessionID, AAL: claims.AAL, CredentialID: claims.CredentialID}
+	caller := Caller{UserID: claims.Subject, SessionID: claims.SessionID, AAL: claims.AAL, CredentialID: claims.CredentialID}
+	if len(claims.AMR) > 0 {
+		caller.SignedInAt = time.Unix(claims.AMR[0].Timestamp, 0)
+	}
+	return caller
 }
 
 // requireAAL2 refuses a sensitive action to a caller who has a verified factor but did not use it
@@ -219,6 +226,9 @@ type EnrolRequest struct {
 	FriendlyName string
 	// Issuer names the application in the authenticator app; empty uses SITE_URL's host.
 	Issuer string
+	// CurrentPassword and Nonce are the fresh proofs an enrolment may come with (see FreshProof).
+	CurrentPassword string
+	Nonce           string
 }
 
 // MFAEnabled reports whether second factors are configured.
@@ -226,7 +236,51 @@ func (service *Service) MFAEnabled() bool {
 	return service.dependencies.FactorKey != nil
 }
 
-// Enrol creates an unverified TOTP factor for the caller. The first right code for it verifies it.
+// checkNewFactor refuses what CreateFactor would, which still decides: another request may add a
+// factor meanwhile.
+func checkNewFactor(user User, friendlyName string) error {
+	verified := 0
+	for _, factor := range user.Factors {
+		if factor.Status != FactorVerified {
+			// The new factor replaces it.
+			continue
+		}
+		verified++
+		if friendlyName != "" && factor.FriendlyName == friendlyName {
+			return ErrFactorNameTaken
+		}
+	}
+	if verified >= maximumFactors {
+		return ErrTooManyFactors
+	}
+	return nil
+}
+
+// requireProofToEnrol asks for a fresh proof, as a password change does: whoever enrols a factor
+// then makes such proofs with its codes, and the owner can no longer change anything without it.
+//
+// A user without a password, on a server that sends no email, has no proof to give before their
+// first factor. Only a recent sign-in can then tell them from the holder of a stolen token.
+func (service *Service) requireProofToEnrol(ctx context.Context, caller Caller, user User, proof FreshProof) error {
+	err := service.requireFreshProof(ctx, caller, user, proof)
+	if !errors.Is(err, ErrReauthenticationNeeded) || service.dependencies.Mailer != nil || user.hasVerifiedFactor() {
+		return err
+	}
+	stored, findErr := service.dependencies.Store.FindUserByEmail(ctx, user.Email)
+	if findErr != nil {
+		return fmt.Errorf("find user: %w", findErr)
+	}
+	if stored.PasswordHash != "" {
+		return err
+	}
+	if service.dependencies.Now().Sub(caller.SignedInAt) >= reauthenticationWindow {
+		return ErrRecentSignInNeeded
+	}
+	return nil
+}
+
+// Enrol creates an unverified TOTP factor for the caller, who gives a fresh proof. The first right
+// code for it verifies it.
 func (service *Service) Enrol(ctx context.Context, caller Caller, request EnrolRequest) (enrolment Enrolment, err error) {
 	defer func() { service.recordRefusal(ctx, audit.FactorEnrolled, audit.User, caller.UserID, err) }()
 	if !service.MFAEnabled() {
@@ -247,6 +301,13 @@ func (service *Service) Enrol(ctx context.Context, caller Caller, request EnrolR
 		return Enrolment{}, ErrAnonymousUser
 	}
 	if err := requireAAL2(caller, user); err != nil {
+		return Enrolment{}, err
+	}
+	// Checked before the proof, so that a refused name does not use it up.
+	if err := checkNewFactor(user, friendlyName); err != nil {
+		return Enrolment{}, err
+	}
+	if err := service.requireProofToEnrol(ctx, caller, user, FreshProof{CurrentPassword: request.CurrentPassword, Nonce: request.Nonce}); err != nil {
 		return Enrolment{}, err
 	}
 

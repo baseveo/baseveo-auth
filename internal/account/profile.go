@@ -21,19 +21,29 @@ type UserUpdate struct {
 	// RedirectTo, when not empty, is the page the email change link opens instead of SITE_URL.
 	RedirectTo string
 	// CurrentPassword and Nonce are the fresh proofs a password or email change may come with
-	// (see requireFreshProof): the user's password, or a code from Reauthenticate.
+	// (see FreshProof).
 	CurrentPassword string
 	Nonce           string
 }
 
-// reauthenticationWindow is how long a fresh proof lets the session change the password or the
-// email address: long enough to type a new password, too short to be kept for later.
+// FreshProof is what a sensitive change may come with (see requireFreshProof): the user's
+// password, or a code from Reauthenticate. Both are empty to use a proof the session made.
+type FreshProof struct {
+	CurrentPassword string
+	Nonce           string
+}
+
+// reauthenticationWindow is how long a fresh proof lets the session make a sensitive change: long
+// enough to type a new password, too short to be kept for later.
 const reauthenticationWindow = 5 * time.Minute
 
 // Errors of reauthentication.
 var (
 	ErrReauthenticationNeeded = errors.New("this change needs a fresh proof: send current_password, " +
 		"or the code of POST /reauthenticate as nonce, or verify a second factor in this session first")
+	// ErrRecentSignInNeeded is the refusal of a user who has neither a password nor emails to prove
+	// who they are with.
+	ErrRecentSignInNeeded       = fmt.Errorf("%w: this user can only sign in again, less than 5 minutes before", ErrReauthenticationNeeded)
 	ErrReauthenticationNotValid = errors.New("wrong current password, or wrong, used or expired reauthentication code")
 	// ErrOtherAddressMustConfirm answers the first of the two confirmations of a secure email
 	// change.
@@ -109,7 +119,7 @@ func (service *Service) UpdateUser(ctx context.Context, caller Caller, update Us
 	}
 	// Checked after the fields, so that a refused field does not use up the proof.
 	if (update.Password != nil || update.Email != nil) && !current.IsAnonymous {
-		if err := service.requireFreshProof(ctx, caller, current, update); err != nil {
+		if err := service.requireFreshProof(ctx, caller, current, FreshProof{CurrentPassword: update.CurrentPassword, Nonce: update.Nonce}); err != nil {
 			refuse(true, err)
 			return UpdatedUser{}, err
 		}
@@ -148,8 +158,10 @@ func (service *Service) UpdateUser(ctx context.Context, caller Caller, update Us
 	return UpdatedUser{User: user, ApplicationSession: applicationSession}, nil
 }
 
-// requireFreshProof accepts a password or address change that comes with a fresh proof of who
-// the caller is, given for this change in this session, whatever the session's age:
+// requireFreshProof accepts a sensitive change that comes with a fresh proof of who the caller is,
+// given for this change in this session, whatever the session's age. Those changes are a new
+// password or address, and what makes such proofs: a second factor and recovery codes. The proof
+// is one of:
 //   - the current password, counted with failed sign-ins (see SignInWithPassword);
 //   - or a code from Reauthenticate, which only works in the session that asked for it;
 //   - or a proof the session made within reauthenticationWindow: a second factor or recovery
@@ -158,13 +170,13 @@ func (service *Service) UpdateUser(ctx context.Context, caller Caller, update Us
 //
 // A wrong password or code gives ErrReauthenticationNotValid; no proof gives
 // ErrReauthenticationNeeded.
-func (service *Service) requireFreshProof(ctx context.Context, caller Caller, current User, update UserUpdate) error {
+func (service *Service) requireFreshProof(ctx context.Context, caller Caller, current User, proof FreshProof) error {
 	now := service.dependencies.Now()
 	switch {
-	case update.CurrentPassword != "":
-		return service.checkCurrentPassword(ctx, current, update.CurrentPassword)
-	case update.Nonce != "":
-		_, err := service.dependencies.Store.UseOneTimeCode(ctx, caller.UserID, PurposeReauthentication, boundCodeHash(caller.SessionID, update.Nonce), now, codeLimits)
+	case proof.CurrentPassword != "":
+		return service.checkCurrentPassword(ctx, current, proof.CurrentPassword)
+	case proof.Nonce != "":
+		_, err := service.dependencies.Store.UseOneTimeCode(ctx, caller.UserID, PurposeReauthentication, boundCodeHash(caller.SessionID, proof.Nonce), now, codeLimits)
 		switch {
 		case errors.Is(err, ErrTooManyCodeAttempts):
 			return err
@@ -222,7 +234,7 @@ func (service *Service) checkCurrentPassword(ctx context.Context, current User, 
 }
 
 // Reauthenticate emails a six-digit code to the caller's address. Sent back as the nonce of a
-// password or email change from the same session within reauthenticationWindow, it proves the
+// sensitive change from the same session within reauthenticationWindow, it proves the
 // change comes from the owner of the address. A code sent less than a minute ago gives
 // ErrTooManyEmails.
 func (service *Service) Reauthenticate(ctx context.Context, caller Caller) error {

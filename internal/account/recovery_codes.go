@@ -57,8 +57,9 @@ type RecoveryCodeStore interface {
 }
 
 // GenerateRecoveryCodes draws new recovery codes for the caller, replacing the previous ones, and
-// returns them, shown once. The caller needs a verified factor, and an aal2 session.
-func (service *Service) GenerateRecoveryCodes(ctx context.Context, caller Caller) (generated []string, err error) {
+// returns them, shown once. The caller needs a verified factor, an aal2 session and, as the codes
+// make fresh proofs, a fresh proof.
+func (service *Service) GenerateRecoveryCodes(ctx context.Context, caller Caller, proof FreshProof) (generated []string, err error) {
 	defer func() { service.recordRefusal(ctx, audit.RecoveryCodesReplaced, audit.User, caller.UserID, err) }()
 	if !service.MFAEnabled() {
 		return nil, ErrMFADisabled
@@ -71,6 +72,9 @@ func (service *Service) GenerateRecoveryCodes(ctx context.Context, caller Caller
 		return nil, ErrNoVerifiedFactor
 	}
 	if err := requireAAL2(caller, user); err != nil {
+		return nil, err
+	}
+	if err := service.requireFreshProof(ctx, caller, user, proof); err != nil {
 		return nil, err
 	}
 

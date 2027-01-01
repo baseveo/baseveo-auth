@@ -16,7 +16,7 @@ Routes have no prefix: the gateway publishes the service under `/auth/v1` and re
 | `POST /token?grant_type=pkce` | `{"auth_code", "code_verifier"}` | 200 and a session, after an OAuth sign-in |
 | `GET /user` | `Authorization: Bearer <access_token>` header | 200 and the user |
 | `PUT /user` | `Authorization: Bearer <access_token>` header, `{"password", "email", "data", "redirect_to", "current_password", "nonce"}`, at least one of the first three | 200 and the user; see "Profile" |
-| `POST /reauthenticate` | `Authorization: Bearer <access_token>` header | 202; emails a code to the user's address, for the `nonce` of `PUT /user` from the same session; see "Profile" |
+| `POST /reauthenticate` | `Authorization: Bearer <access_token>` header | 202; emails a code to the user's address, for the `nonce` of `PUT /user`, `POST /factors` or `POST /recovery-codes` from the same session; see "Profile" |
 | `POST /logout?scope=local` | `Authorization: Bearer <access_token>` header; `scope` is `local` (default), `global` or `others` | 204 |
 | `POST /verify` | `{"type", "token"}` or `{"type", "email", "code"}`; `type` is `signup`, `recovery`, `magiclink`, `email_change` or `invite` | 200 and a session; 200 and `{"message"}`, without a session, for the first of the two confirmations of a secure email change |
 | `POST /resend` | `{"email", "redirect_to"}` | 202, whether or not an email is sent |
@@ -26,11 +26,11 @@ Routes have no prefix: the gateway publishes the service under `/auth/v1` and re
 | `GET /callback` | opened by the provider, without an API key | 302 to `redirect_to?code=…` or `redirect_to?error=…` |
 | `POST /callback` | form posted by Apple, without an API key | 303 to `redirect_to?code=…` or `redirect_to?error=…` |
 | `POST /anonymous` | `{"data"}`, optional, becomes `user_metadata` | 201 and a session for an anonymous user; see "Anonymous sign-in" |
-| `POST /factors` | `Authorization` header, `{"factor_type": "totp", "friendly_name", "issuer"}` | 200 and `{"id", "factor_type", "friendly_name", "totp": {"secret", "uri", "qr_code"}}`; see "Second factor" |
+| `POST /factors` | `Authorization` header, `{"factor_type": "totp", "friendly_name", "issuer", "current_password", "nonce"}` | 200 and `{"id", "factor_type", "friendly_name", "totp": {"secret", "uri", "qr_code"}}`; see "Second factor" |
 | `POST /factors/{id}/challenge` | `Authorization` header | 200 and `{"id", "expires_at"}` |
 | `POST /factors/{id}/verify` | `Authorization` header, `{"challenge_id", "code"}` | 200 and an `aal2` session |
 | `DELETE /factors/{id}` | `Authorization` header | 204 |
-| `POST /recovery-codes` | `Authorization` header | 200 and `{"codes"}`, 10 new codes that replace the previous ones; see "Recovery codes" |
+| `POST /recovery-codes` | `Authorization` header, `{"current_password", "nonce"}`, optional | 200 and `{"codes"}`, 10 new codes that replace the previous ones; see "Recovery codes" |
 | `GET /recovery-codes` | `Authorization` header | 200 and `{"remaining", "created_at"}` |
 | `POST /recovery-codes/verify` | `Authorization` header, `{"code"}` | 200 and an `aal2` session |
 | `GET /settings` | `anon` key | 200 and `{"providers", "signup_enabled", "email_enabled", "email_confirmation_required", "mfa_enabled", "anonymous_sign_in_enabled", "password_min_length", "captcha"}`; `captcha` is `null`, or `{"provider"}` when a CAPTCHA is required |
@@ -103,19 +103,19 @@ Besides identity and metadata, the access token carries `aal` (`aal1` or `aal2`)
 
 As soon as a user has a verified factor, `password` and `email` require an `aal2` session (403 `insufficient_aal` otherwise): a stolen password is not enough to take over the account.
 
-`password` and `email` also require a fresh proof of identity, given for this change in this session, however recent the session: a stolen access token, or a session taken over on an unlocked device, must not be enough to lock the owner out. The proof is one of:
+`password` and `email` also require a fresh proof of identity, given for this change in this session, however recent the session: a stolen access token, or a session taken over on an unlocked device, must not be enough to lock the owner out. So do enrolling a second factor and generating recovery codes, as their codes make such proofs. The proof is one of:
 
 - `current_password`, sent with the change, for users who have a password. A wrong one answers 400 `reauthentication_not_valid` (`parameter` `current_password`) and counts as a failed sign-in of the address: 10 within 15 minutes give 429 `rate_limited` (reason `too_many_sign_in_attempts`, `Retry-After`), for sign-ins too.
 - `nonce`: the six-digit code that `POST /reauthenticate` emails to the current address, for users without a password (OAuth, email links). It only works in the session that asked for it, once, within 5 minutes. At most one email per minute (429 `rate_limited`, reason `email_sent_recently`, beyond). A wrong, used or expired code answers 400 `reauthentication_not_valid` (`parameter` `nonce`) and counts as a wrong email code (see "Emails"). `POST /reauthenticate` answers 503 `email_disabled` without SMTP and 422 `anonymous_user` for an anonymous user.
 - A proof the session itself made less than 5 minutes ago: a second factor or recovery code verified in it (a new challenge, not the aal2 the session already had), or the password recovery or invitation link or code that opened it. It covers one change; a refused field does not use it.
 
-Without a proof, `PUT /user` answers 401 `reauthentication_needed`, with `expected` `["current_password", "nonce"]`. `data` alone needs none, nor does an anonymous user giving their first address and then, in the session that confirmed it, a password. Administration routes (`service_role`) need none. An anonymous user can only choose a password after confirming an address (422 `anonymous_user`).
+Without a proof, `PUT /user`, `POST /factors` and `POST /recovery-codes` answer 401 `reauthentication_needed`, with `expected` `["current_password", "nonce"]`. `data` alone needs none, nor does an anonymous user giving their first address and then, in the session that confirmed it, a password. Administration routes (`service_role`) need none. An anonymous user can only choose a password after confirming an address (422 `anonymous_user`).
 
 ## Second factor
 
 RFC 6238 TOTP codes (SHA-1, 6 digits, 30 seconds), those of authenticator apps. An MFA key (`MFA_ENCRYPTION_KEY` or `MFA_ENCRYPTION_KEYS`) is required; without one, the `/factors` and `/recovery-codes` routes answer 503 `mfa_disabled`.
 
-1. `POST /factors` creates an `unverified` factor and returns its secret, only once: as text (`secret`), as an `otpauth://` URI (`uri`) and as an SVG QR code to display in an `<img>` tag (`qr_code`). `issuer`, the name shown in the app, defaults to the host of `SITE_URL`.
+1. `POST /factors`, with a fresh proof (see "Profile"), creates an `unverified` factor and returns its secret, only once: as text (`secret`), as an `otpauth://` URI (`uri`) and as an SVG QR code to display in an `<img>` tag (`qr_code`). `issuer`, the name shown in the app, defaults to the host of `SITE_URL`.
 2. `POST /factors/{id}/challenge` opens a 5-minute challenge, tied to the request's session.
 3. `POST /factors/{id}/verify` checks the code. A correct code verifies the factor if it was not verified yet, raises the session to `aal2` and returns a new session; the previous access token stays `aal1` until it expires, and a refresh keeps the level.
 
@@ -123,13 +123,15 @@ The codes of the previous and next steps are also accepted, but a code already a
 
 As soon as a factor is verified, enrolling another one or deleting one requires an `aal2` session (403 `insufficient_aal`). An administrator deletes the factor of a user who lost their device through `DELETE /admin/users/{id}/factors/{factor_id}`. An anonymous user cannot enroll a factor (403 `anonymous_user`).
 
+Without SMTP, a user who has no password (OAuth) has no proof to give for their first factor: they enroll it less than 5 minutes after a sign-in. Later, 401 `reauthentication_needed` comes without `expected`, and its message asks for a new sign-in.
+
 The secret is encrypted with AES-256-GCM under the MFA key, with a random nonce, bound to the factor's ID and to the key's ID: a copy of the database alone does not give away the second factors. Losing the key makes the factors unusable: start the service without any MFA key, then delete them through the administration route. To replace the key, see "Rotating the MFA key".
 
 ### Recovery codes
 
 Recovery codes stand in for the second factor of a user who lost their device, without waiting for an administrator.
 
-1. `POST /recovery-codes` returns 10 codes such as `7k2mq-x9df4`, only once: the application shows them to the user, who keeps them somewhere safe. It needs a verified factor (422 `no_verified_factor` otherwise) and an `aal2` session, and replaces any previous codes.
+1. `POST /recovery-codes` returns 10 codes such as `7k2mq-x9df4`, only once: the application shows them to the user, who keeps them somewhere safe. It needs a verified factor (422 `no_verified_factor` otherwise), an `aal2` session and a fresh proof (see "Profile"), and replaces any previous codes. Right after verifying the factor, the session holds that proof: no body is needed.
 2. After a sign-in with their password, a user without their device sends one of them to `POST /recovery-codes/verify`, in place of a challenge and a TOTP code. A correct code raises the session to `aal2` (`amr` method `recovery_code`) and returns a new session, with which the user deletes the lost factor and enrolls a new one. A code works once; a wrong or used code gives 400 `mfa_verification_failed` with reason `invalid_code`.
 3. `GET /recovery-codes` returns how many codes remain unused and when they were created (`null` without codes), so that the application can suggest new ones when few remain.
 
@@ -311,7 +313,7 @@ The link and the code of the same email can only be used once between them; they
 
 `POST /otp` creates an account without a password for an unknown address, unless `"create_user": false`. A password sign-in to such an account fails like a wrong password; the user can choose one through `PUT /user`.
 
-When a still unconfirmed account is confirmed by a sign-in or reset email, rather than by its sign-up email, its password is erased and its sessions are revoked: someone who registered another person's address thus loses access.
+When a still unconfirmed account is confirmed by a sign-in or reset email, rather than by its sign-up email, its password is erased, its sessions are revoked and its pending email change is cancelled: someone who registered another person's address thus loses access.
 
 When SMTP is configured, confirmation is mandatory unless `EMAIL_CONFIRMATION_REQUIRED=false`: sign-up returns no session and a password sign-in to an unconfirmed account answers `email_not_confirmed`. Sign-up answers 202 with the same body whether the address is new or already taken, so accounts are not revealed; for a taken address that is not confirmed yet, a new confirmation email goes out, and a confirmed account receives nothing. Accounts created through `POST /admin/users` are confirmed automatically.
 

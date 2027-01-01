@@ -25,6 +25,9 @@ type enrolRequest struct {
 	FactorType   string `json:"factor_type"`
 	FriendlyName string `json:"friendly_name"`
 	Issuer       string `json:"issuer"`
+	// CurrentPassword and Nonce are the fresh proof, as for PUT /user.
+	CurrentPassword string `json:"current_password"`
+	Nonce           string `json:"nonce"`
 }
 
 type totpEnrolment struct {
@@ -121,6 +124,7 @@ func (handler *Handler) enrol(writer http.ResponseWriter, request *http.Request)
 	enrolment, err := handler.service.Enrol(request.Context(), NewCaller(claims), EnrolRequest(body))
 	switch {
 	case writeFactorError(writer, request, err):
+	case writeFreshProofError(writer, err, body.CurrentPassword):
 	case errors.Is(err, ErrUnknownFactorType):
 		httperror.Write(writer, http.StatusBadRequest, httperror.Response{
 			Error: "invalid_request", Reason: "unknown_factor_type", Message: ErrUnknownFactorType.Error(),

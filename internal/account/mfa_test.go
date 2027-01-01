@@ -66,7 +66,7 @@ type userWithFactorsBody struct {
 
 func (client mfaClient) enrol(accessToken, friendlyName string) enrolmentBody {
 	client.t.Helper()
-	recorder := client.send(http.MethodPost, "/factors", `{"factor_type":"totp","friendly_name":"`+friendlyName+`"}`, accessToken)
+	recorder := client.send(http.MethodPost, "/factors", `{"factor_type":"totp","friendly_name":"`+friendlyName+`",`+currentPasswordJSON+`}`, accessToken)
 	require.Equal(client.t, http.StatusOK, recorder.Code, recorder.Body.String())
 	return decode[enrolmentBody](client.t, recorder)
 }
